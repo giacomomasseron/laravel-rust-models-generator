@@ -1,28 +1,51 @@
 # Generate Laravel Rust models from an existing database
 
-A [Laravel Rust](https://laravel.com/rust) port of [giacomomasseron/laravel-models-generator](https://github.com/giacomomasseron/laravel-models-generator). It reads your database and writes `#[model]` structs, with their relationships and optional factories, into `src/models/`.
+A [Laravel Rust](https://laravel.com/rust) port of [giacomomasseron/laravel-models-generator](https://github.com/giacomomasseron/laravel-models-generator). It reads your database and writes `#[model]` structs into `src/models/`, with their relationships and, optionally, factories.
 
-Major features:
-- Relationships: `belongs_to`, `has_many`, `belongs_to_many` and polymorphic `morph_to` / `morph_many`
-- Factories, written below each model
-- Uuid / Ulid keys, enum and JSON columns (through `column_types`)
+```bash
+laravel laravel-models-generator:generate -f
+```
+
+- Every table becomes a model with typed fields, keys, defaults and doc comments
+- Relationships: `belongs_to`, `has_many`, `belongs_to_many`, and polymorphic `morph_to` / `morph_many`
+- Factories with fake values, written below each model
+- Uuid / Ulid keys, enums and JSON structs through `column_types`
 - Safe to re-run: only files it generated are rewritten, and a run whose output doesn't compile is rolled back
 
-## Drivers supported
+## Contents
 
-Everything Laravel Rust supports:
-- MariaDB
-- MySQL
-- PostgreSQL
-- SQLite
+- [Requirements](#requirements)
+- [Installation](#installation)
+- [Usage](#usage)
+- [What gets generated](#what-gets-generated)
+- [Types](#types)
+- [Names](#names)
+- [Relationships](#relationships)
+- [Factories](#factories)
+- [Re-running, and your own code](#re-running-and-your-own-code)
+- [Config](#config)
+- [Multiple connections and schemas](#multiple-connections-and-schemas)
+- [Warnings](#warnings)
+- [Differences from the PHP package](#differences-from-the-php-package)
+- [Known limitations](#known-limitations)
+- [Development](#development)
+- [License](#license)
+
+## Requirements
+
+- Rust 1.99 or newer
+- A Laravel Rust 0.1 app (`laravel-rust = "0.1"` with the `database` feature and a driver)
+- A database Laravel Rust supports: MariaDB, MySQL, PostgreSQL or SQLite
 
 ## Installation
 
+The crate isn't on crates.io yet. Install it from GitHub:
+
 ```bash
-cargo add laravel-models-generator
+cargo add laravel-models-generator --git https://github.com/giacomomasseron/laravel-rust-models-generator --tag v0.0.1
 ```
 
-Register the provider in `src/app.rs`:
+Register the service provider in `src/app.rs`. It adds the command and the [config](#config) section:
 
 ```rust
 Application::configure()
@@ -31,66 +54,393 @@ Application::configure()
     })
 ```
 
-Generated JSON columns use `serde_json::Value`. If your app has JSON columns and no `serde_json` dependency, run `cargo add serde_json`.
+Your app needs a `models` module, declared with `mod models;` in `src/main.rs` (the starter app already has one). Generated models refer to each other as `super::Post`, so any model you wrote yourself must be re-exported from `src/models/mod.rs` (`pub use user::User;`), as the starter `User` is.
+
+If your database has JSON columns, add `serde_json` too, because they're generated as `serde_json::Value`:
+
+```bash
+cargo add serde_json
+```
 
 ## Usage
+
+Run it from your app's root:
 
 ```bash
 laravel laravel-models-generator:generate
 ```
 
-With factories:
+| Option | What it does |
+| --- | --- |
+| `-c`, `--connection <NAME>` | Read this connection instead of the default one |
+| `-s`, `--schema <NAME>` | Read only this Postgres schema, or this MySQL/MariaDB database |
+| `-t`, `--table <NAME>` | Write only this table's model |
+| `-f`, `--factory` | Write a factory below each model |
 
 ```bash
-laravel laravel-models-generator:generate -f
+laravel laravel-models-generator:generate -f             # every table, with factories
+laravel laravel-models-generator:generate -t users       # only src/models/user.rs
+laravel laravel-models-generator:generate -c reporting   # another connection
+laravel laravel-models-generator:generate -s billing     # one Postgres schema
 ```
 
-From a specific connection, schema or table:
+A run reads the schema, builds every model, writes the files, then runs `cargo check` on your app. It prints a [warning](#warnings) for everything it skipped or guessed, and ends with:
 
-```bash
-laravel laravel-models-generator:generate -c reporting
-laravel laravel-models-generator:generate -s public
-laravel laravel-models-generator:generate -t users
+- `Check out your models` (or `Check out your users model` with `-t`), exit status 0.
+- `The generated models don't compile, so nothing was changed.` followed by the compiler errors, exit status 1. Every file is back as it was.
+- `There are no tables and/or views in the connection you used. Please check the config file.`, exit status 1, when there was nothing to write.
+
+`-t` writes one model but still reads every table, so that model's relationships are complete. It doesn't delete stale files.
+
+## What gets generated
+
+A new app already has a `users` table, and the starter `User` model with a `u64` key and its own factory. Add these tables:
+
+```sql
+CREATE TABLE tags  (id INTEGER PRIMARY KEY, name VARCHAR(255) NOT NULL);
+CREATE TABLE posts (
+    id INTEGER PRIMARY KEY,
+    author_id INTEGER NOT NULL REFERENCES users(id),
+    editor_id INTEGER REFERENCES users(id),
+    title VARCHAR(255) NOT NULL,
+    body TEXT,
+    type VARCHAR(20) NOT NULL DEFAULT 'article',
+    votes INTEGER NOT NULL DEFAULT 0,
+    price NUMERIC,
+    opens_at TIME NOT NULL,
+    created_at DATETIME,
+    updated_at DATETIME
+);
+CREATE TABLE post_tag (post_id INTEGER NOT NULL REFERENCES posts(id), tag_id INTEGER NOT NULL REFERENCES tags(id));
 ```
 
-`-s` narrows down to one Postgres schema, or one MySQL/MariaDB database. The framework only lists the schemas in Postgres' search path and the current MySQL database.
-
-## Example
-
-For `posts (id, author_id → users, title, votes default 0, created_at, updated_at)`, it writes `src/models/post.rs`:
+`laravel laravel-models-generator:generate -f` writes `src/models/post.rs`:
 
 ```rust
 // @generated by laravel-models-generator. Delete this line to keep your changes; the file will then never be regenerated.
-use laravel::model::{BelongsTo, model};
+use laravel::model::{BelongsTo, BelongsToMany, Faker, IntoCreate, create, factory, model};
+use laravel::numeric::Decimal;
 use laravel::time::Timestamp;
+use laravel::time::civil;
 
-use super::User;
+use super::{Tag, User};
 
 #[model(table = "posts")]
 pub struct Post {
     pub id: i64,
-    pub author_id: i64,
+    pub author_id: u64,
+    pub editor_id: Option<u64>,
     pub title: String,
+    pub body: Option<String>,
+    #[column("type")]
+    #[default]
+    pub type_: String,
     #[default]
     pub votes: i64,
+    pub price: Option<Decimal>,
+    pub opens_at: civil::Time,
     pub created_at: Option<Timestamp>,
     pub updated_at: Option<Timestamp>,
 
     #[belongs_to]
     pub author: BelongsTo<User>,
+    #[belongs_to]
+    pub editor: BelongsTo<Option<User>>,
+    #[belongs_to_many(table = "post_tag", foreign_join_key = "post_id", related_join_key = "tag_id")]
+    pub tags: BelongsToMany<Tag>,
+}
+
+#[factory(Post)]
+pub struct PostFactory;
+
+impl PostFactory {
+    fn definition(fake: &mut Faker) -> impl IntoCreate<Post> {
+        create!(Post {
+            author: User::factory(),
+            title: fake.sentence(),
+            opens_at: <civil::Time>::default(),
+        })
+    }
 }
 ```
 
-It also adds `mod post; pub use post::Post;` to a marked block in `src/models/mod.rs`, and `#[has_many(foreign_key = "author_id")] pub posts: HasMany<Post>` to `User`.
+The foreign keys are `u64` because that's the type of `User`'s key, and `author` uses the starter `UserFactory`. `tag.rs` gets `posts: BelongsToMany<Post>`.
 
-## Your own code, and re-running
+`User` is yours (its file has no marker), so it isn't touched. The run prints what it skipped, and what `User` would have got, for you to copy if you want it:
 
-Every generated file starts with the `@generated` line above, and only marked files are ever rewritten or deleted.
+```
+Skipped post_tag: a model needs a single-column primary key.
+User would get has_many posts_as_author
+User would get has_many posts_as_editor
+```
 
-- **Add behaviour** in separate `impl Post { ... }` blocks in another file. Rust allows `impl` blocks anywhere in the crate, so regenerating never touches them. This replaces the PHP package's base classes.
-- **Take a file over** by deleting its first line. The generator then leaves it alone forever, keeps it declared in `mod.rs`, and prints the relationships it would have added. The starter `User` model, which carries the login wiring (`Authenticatable`, `PasswordHash`), has no marker, so it is never touched.
-- **`mod.rs`**: only the lines between `// @generated:start laravel-models-generator` and `// @generated:end` are managed. Everything else in the file is yours.
-- **Compile check**: after writing, the command runs `cargo check`. If the app no longer compiles (a wrong `column_types` path, for example), every file is restored, the compiler errors are printed, and the command exits with status 1.
+`src/models/mod.rs` gets a managed block below your own lines:
+
+```rust
+mod user;
+
+pub use user::{User, UserFactory};
+
+// @generated:start laravel-models-generator
+mod post;
+pub use post::{Post, PostFactory};
+mod tag;
+pub use tag::{Tag, TagFactory};
+// @generated:end
+```
+
+### Which tables get a model
+
+- Every table and, with `views` on, every view
+- Except the tables in [`except`](#config) (migrations, the framework's own tables, ...)
+- Except tables without a single-column primary key: a Laravel Rust model needs exactly one key. Pivot tables usually have none, and still produce [`belongs_to_many`](#belongs_to_many) relationships
+- Except views without an `id` column, which is then used as their key
+
+### Fields
+
+Each column becomes a `pub` field, in the table's column order:
+
+| Column | Field |
+| --- | --- |
+| Nullable | `Option<T>` |
+| Has a database default (not auto-increment) | `#[default]`, so `create!` may leave it out |
+| Is the primary key, and isn't named `id` | `#[key]` |
+| Its name isn't a valid field name | renamed, with `#[column("original")]` (see [Names](#names)) |
+| `password` or `remember_token` | `#[serde(skip)]`, so it never appears in JSON |
+| Has a comment | `///` doc comment, unless `comments` is off |
+| Listed in `exclude_columns` | left out (never the key) |
+
+The key is never `Option` or `#[default]`. Its type is the column's own: `i64` for an integer key, or `Uuid`, `Ulid` or `String` through `column_types`.
+
+### The `#[model]` attribute
+
+| Argument | When |
+| --- | --- |
+| `table = ".."` | Always, unless `table` is off. Then only when the table name isn't the model's convention (`Post` → `posts`) |
+| `connection = ".."` | When `-c` names a connection other than the default, and `connection` is on |
+| `morph = ".."` | When the table is in `morph_names` |
+
+## Types
+
+The native column type, as the database reports it, picks the Rust type:
+
+| Column type | Rust type |
+| --- | --- |
+| `tinyint(1)`, `bool`, `boolean` | `bool` |
+| `tinyint`, `smallint`, `mediumint`, `int`, `integer`, `bigint` (signed or unsigned), `int2`/`int4`/`int8`, `serial`, `smallserial`, `bigserial` | `i64` |
+| `real` (Postgres), `float` (MySQL/MariaDB), `float4` | `f32` |
+| `double`, `double precision`, `float8`, `real` (SQLite), `float` (others) | `f64` |
+| `decimal`, `numeric` | `Decimal` |
+| `char`, `varchar`, `character varying`, `nchar`, `nvarchar`, `text`, `tinytext`, `mediumtext`, `longtext`, `clob`, `citext`, `enum`, `set` | `String` |
+| `uuid` | `Uuid` |
+| `json`, `jsonb` | `serde_json::Value` |
+| `blob`, `tinyblob`, `mediumblob`, `longblob`, `bytea`, `binary`, `varbinary` | `Vec<u8>` |
+| `timestamp`, `timestamptz`, `datetime` | `Timestamp` |
+| `date` | `civil::Date` |
+| `time`, `timetz` | `civil::Time` |
+| `inet` | `IpAddr` |
+| anything else | `String`, with a warning |
+
+Some columns are typed by more than their native type, in this order:
+
+1. [`column_types`](#column_types) wins over everything.
+2. A foreign key takes the type of the field it references, because the framework only joins fields of exactly the same type. A new app's starter `User` has a `u64` key, so every `user_id` column becomes `u64`. For a model you wrote yourself, the type is read from its file.
+3. A polymorphic `<name>_type` column becomes `MorphType<Name>`, and `<name>_id` takes its parents' key type.
+4. `password` becomes `PasswordHash` and `remember_token` becomes `RememberToken`.
+
+Every integer is `i64`, whatever its width or sign, because Laravel Rust reads them all into `i64`.
+
+`datetime` and `timestamp` columns are `Timestamp`, read as UTC, as Laravel Rust and PHP Laravel's default do. If yours are stored in local time, map them to `civil::DateTime` with `column_types`.
+
+## Names
+
+| What | Rule | Example |
+| --- | --- | --- |
+| Model | `table_prefix` removed, then singular and StudlyCase | `blog_posts` → `BlogPost` |
+| File and module | snake_case of the model | `BlogPost` → `blog_post.rs`, `mod blog_post;` |
+| Field | the column, snake_cased if needed | `uploaderId` → `uploader_id` with `#[column("uploaderId")]` |
+| Factory | the model plus `Factory` | `PostFactory` |
+
+Names that wouldn't compile are adjusted:
+
+| Problem | Fix | Example |
+| --- | --- | --- |
+| The model name is a prelude type or one the generated files import (`Option`, `Result`, `String`, `Vec`, `Box`, `Timestamp`, `Decimal`, `Uuid`, `Faker`, `BelongsTo`, ...) | `Model` suffix | `options` → `OptionModel` |
+| The module is a Rust keyword | raw identifier | `types` → `mod r#type;` |
+| The module is `crate` or `super` | `_` suffix | `crates` → `crate_.rs`, `mod crate_;` |
+| A field is a Rust keyword | `_` suffix and `#[column]` | `type` → `type_` |
+| A field is a method `#[model]` generates (`query`, `find`, `create`, `delete`, `update`, `fill`, `factory`, ...) | `_` suffix and `#[column]` | `query` → `query_` |
+| A field has other characters, or starts with a digit | `_` in their place, `_` prefix | `2fa-code` → `_2fa_code` |
+| A relationship is a Rust keyword | raw identifier | `type_id` → `pub r#type: BelongsTo<Type>` |
+| A relationship is a `#[model]` method, or `self` / `crate` / `super` | `_` suffix | `query_id` → `query_` |
+
+Relationship names have their own rules, below.
+
+## Relationships
+
+Relationships come from the database's foreign keys and from the [`morphs`](#polymorphic-relationships) config. Only single-column foreign keys are used.
+
+Attribute arguments are only written when the framework's convention would get them wrong, so most relationships are a bare `#[belongs_to]` or `#[has_many]`.
+
+### belongs_to
+
+Every foreign key gives its table a `belongs_to`.
+
+- **Name:** the column without its `_<referenced column>` suffix (`author_id` → `users.id` gives `author`, `country_code` → `countries.code` gives `country`). When the column doesn't end that way, the singular of the referenced table (`owner` → `users.id` gives `user`).
+- **Type:** `BelongsTo<User>`, or `BelongsTo<Option<User>>` when the column is nullable.
+- **`foreign_key`:** when the column isn't `<name>_id`.
+- **`owner_key`:** when the column references a column other than the key.
+
+```rust
+#[belongs_to]
+pub author: BelongsTo<User>,
+#[belongs_to(foreign_key = "country_code", owner_key = "code")]
+pub country: BelongsTo<Option<Country>>,
+```
+
+### has_many
+
+Every `belongs_to` gives the referenced table the inverse `has_many`.
+
+- **Name:** the plural of the child model (`Post` gives `posts`). When the same child references the parent more than once, each gets its role: `posts_as_author`, `posts_as_editor`.
+- **`foreign_key`:** when the column isn't `<parent>_id` (`user_id` for `User`).
+- **`local_key`:** when the foreign key references a column other than the key.
+
+A self-reference (`posts.parent_id` → `posts.id`) gives `Post` both `parent: BelongsTo<Post>` and `posts: HasMany<Post>`.
+
+### belongs_to_many
+
+Every table with foreign keys to two different tables links them both ways, as in the PHP package. Both foreign keys must reference keys, because the framework joins on them.
+
+- **Name:** for a conventional pivot (`post_tag` or `tag_post`), the plural of the related table: `Post` gets `tags` and `Tag` gets `posts`. For any other table, the table name without the owner's singular prefix, then the related plural: `memberships (user_id, team_id)` gives `User` a `memberships_teams`, and `user_roles (user_id, role_id)` gives `User` a `roles_roles`.
+- **Arguments:** always `table`, `foreign_join_key` and `related_join_key`.
+
+```rust
+#[belongs_to_many(table = "post_tag", foreign_join_key = "post_id", related_join_key = "tag_id")]
+pub tags: BelongsToMany<Tag>,
+```
+
+An ordinary table with two foreign keys also produces these relationships. If you don't want them, take the file over or use [`exclude_relationships`](#exclude_relationships).
+
+### Polymorphic relationships
+
+A table with a `<name>_type` and a `<name>_id` column is a polymorphic child. Its parents are the tables you list in `morphs` with that name, because the database can't tell which tables they are.
+
+With these tables:
+
+```
+posts:    id, title
+videos:   id, title
+comments: id, body, commentable_type, commentable_id
+```
+
+and `morphs = { "posts": "commentable", "videos": "commentable" }`, `comment.rs` gets an enum of the parents and a `morph_to`:
+
+```rust
+#[morph]
+pub enum Commentable {
+    Post(Post),
+    Video(Video),
+}
+
+#[model(table = "comments")]
+pub struct Comment {
+    pub id: i64,
+    pub body: String,
+    pub commentable_type: MorphType<Commentable>,
+    pub commentable_id: i64,
+
+    #[morph_to]
+    pub commentable: MorphTo<Commentable>,
+}
+```
+
+`Post` and `Video` each get the inverse:
+
+```rust
+#[morph_many(Comment::commentable)]
+pub comments: MorphMany<Comment>,
+```
+
+Every parent must have the same key type, which `commentable_id` then takes. A child whose parents have different key types gets no polymorphic relationship, and a warning.
+
+Laravel Rust stores the snake_case model name (`post`) in `commentable_type`, while PHP Laravel stores the class name (`App\Models\Post`). If the database was written by a PHP app, set `morph_names = { "posts": "App\\Models\\Post" }`. The model then gets `#[model(morph = "App\\Models\\Post")]` and reads the existing rows.
+
+### When a relationship is skipped
+
+Each of these gets a [warning](#warnings):
+
+- The related table has no model (it's in `except`, or has no single-column key).
+- The foreign-key column is in `exclude_columns`.
+- The name is already used by a field or another relationship.
+- A model you wrote yourself would get it. The warning names it, so you can add it by hand.
+
+## Factories
+
+With `-f`, every model except views and the tables in `exclude_factories` gets a factory in its own file, below the struct. The factory fills every column that `create!` needs:
+
+- **Left out:** nullable columns, columns with a database default, `created_at` and `updated_at` (the framework fills them), and integer, Uuid and Ulid keys (the database or the framework creates them). A `String` key gets `fake.alphanumeric(16)`.
+- **A required `belongs_to`:** the parent's own factory, `author: User::factory()`, when the parent has one. Otherwise, or when the model references itself, a fake id with a comment: `// shortcut: may violate the foreign key, set it in your seeder`.
+- **A required `morph_to`:** the first parent's factory, `commentable: Post::factory()`. Without one, `MorphType::of::<Post>()` and a fake id, with the same comment.
+- **Any other column:** a fake value, by column name for strings, otherwise by type.
+
+| Column name (strings) | Value |
+| --- | --- |
+| `name` | `fake.name()` |
+| `first_name`, `last_name` | `fake.first_name()`, `fake.last_name()` |
+| `username`, `user_name` | `fake.user_name()` |
+| `email` | `fake.unique().email()` |
+| `title` | `fake.sentence()` |
+| `slug` | `fake.slug()` |
+| `url` | `fake.url()` |
+| `phone`, `phone_number` | `fake.phone_number()` |
+| `city`, `country`, `company` | `fake.city()`, `fake.country()`, `fake.company()` |
+| `address`, `street_address` | `fake.street_address()` |
+| `postal_code`, `zip` | `fake.postal_code()` |
+| `body`, `content`, `description` | `fake.paragraph()` |
+
+| Type | Value |
+| --- | --- |
+| `String` | `fake.word()` |
+| `PasswordHash` | `"password"` |
+| `i64` | `fake.number(1..=100)` |
+| `f64` / `f32` | `fake.float(0.0..=100.0)` |
+| `Decimal` | `fake.decimal(1..=999, 2)` |
+| `bool` | `fake.boolean(50)` |
+| `Timestamp` | `fake.past(30.days())` |
+| `civil::Date` | `fake.past_date(30.days())` |
+| `Uuid` / `Ulid` | `fake.uuid()` / `fake.ulid()` |
+| `serde_json::Value` | `serde_json::json!({})` |
+| `Vec<u8>` | `Vec::<u8>::new()` |
+| `IpAddr` | `127.0.0.1` |
+| anything else (`civil::Time`, your enums and structs) | `<T>::default()` |
+
+Use them as any Laravel Rust factory:
+
+```rust
+let post = Post::factory().create().await?;
+let posts = Post::factory().count(3).for_(Post::author, &user).create().await?;
+```
+
+`users` is in `exclude_factories` by default, as in the PHP package. A model you wrote yourself whose file has a `#[factory(..)]`, like the starter `User`, is still used as a parent factory.
+
+## Re-running, and your own code
+
+Every generated file starts with this line:
+
+```rust
+// @generated by laravel-models-generator. Delete this line to keep your changes; the file will then never be regenerated.
+```
+
+The generator only ever rewrites or deletes files that start with it. So you can run it after every migration.
+
+- **Add behaviour** in a separate `impl Post { ... }` block, in another file. Rust allows `impl` blocks anywhere in the crate, so regenerating never touches them. This replaces the PHP package's base classes.
+- **Take a file over** by deleting its first line. From then on, the generator leaves the file alone, keeps it declared in `mod.rs`, still uses it as a relationship target, reads its key type, and prints the relationships it would have added. The starter `User` model, which carries the login wiring (`Authenticatable`, `PasswordHash`), has no marker, so it's never touched.
+- **`mod.rs`**: only the lines between `// @generated:start laravel-models-generator` and `// @generated:end` are managed. Everything else in the file is yours. The first run appends the block. If a model you took over is declared inside the block, its lines move above the block. The block is rewritten on every run, sorted by file name.
+- **Stale files**: a generated file whose table no longer exists is deleted, unless `clean` is off. Runs with `-t`, `-c` or `-s` never delete.
+- **Compile check**: after writing, the command runs `cargo check --quiet --message-format short` in the app (through `$CARGO` when set). If the app doesn't compile, every written file is restored, every deleted file is put back, the compiler errors are printed, and the command exits with status 1. The usual cause is a wrong `column_types` path, or a hand-written model that isn't re-exported from `mod.rs`.
+
+The check compiles your whole app, so an error that was already there also rolls the run back. Fix it first.
 
 ## Config
 
@@ -102,77 +452,110 @@ use laravel_models_generator::Config;
 Application::configure()
     .with_config(|config, _| {
         let models = config.section_mut::<Config>();
-        models.morphs.insert("posts".into(), "imageable".into());
+        models.morphs.insert("posts".into(), "commentable".into());
+        models.morphs.insert("videos".into(), "commentable".into());
         models.column_types.insert("users.plan".into(), "crate::enums::Plan".into());
         models.except.push("audits".into());
+        models.exclude_columns.push("/^legacy_/i".into());
     })
 ```
 
-| Field | Default | What it does |
-| --- | --- | --- |
-| `path` | `"src/models"` (env `MODELS_GENERATOR_PATH`) | Where models are written, relative to the app root |
-| `clean` | `true` | Delete generated files whose table no longer exists. Never touches unmarked files. Off when `-c` or `-s` is given, since another connection's models may share the directory |
-| `views` | `false` | Also generate models for views that have an `id` column |
-| `table` | `true` | Always emit `#[model(table = "..")]` |
-| `connection` | `true` | Emit `#[model(connection = "..")]` when `-c` names a connection other than the default. Models on the default connection get no attribute, so `db::using_connection` (tenancy, tests) keeps working |
-| `comments` | `true` | Column comments become `///` doc comments |
-| `table_prefix` | `""` | Removed from table names before naming models |
-| `except` | `migrations`, `failed_jobs`, `password_resets`, `personal_access_tokens`, `password_reset_tokens`, and the framework's `cache`, `cache_locks`, `jobs`, `job_batches`, `sessions`, `features`, `workflow_*` tables | Tables that get no model |
-| `exclude_columns` | `[]` | Columns left out of models: an exact name, or `/regex/flags` |
-| `exclude_factories` | `users`, `jobs`, `job_batches`, `failed_jobs` | Tables that get no factory |
-| `exclude_relationships` | `{}` | `table => [related tables]` whose relationships are skipped |
-| `morphs` | `{}` | `table => morph name`, see below |
-| `morph_names` | `{}` | `table => stored morph value`, see below |
-| `column_types` | `{}` | `"table.column" => Rust type`, see below |
+| Field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `path` | `String` | `"src/models"`, or the `MODELS_GENERATOR_PATH` env var | Where models are written, relative to the app root |
+| `clean` | `bool` | `true` | Delete generated files whose table no longer exists. Never touches unmarked files. Off when `-c` or `-s` is given |
+| `views` | `bool` | `false` | Also generate models for views that have an `id` column |
+| `table` | `bool` | `true` | Always emit `#[model(table = "..")]`. When off, only for tables that don't follow the convention |
+| `connection` | `bool` | `true` | Emit `#[model(connection = "..")]` when `-c` names a connection other than the default |
+| `comments` | `bool` | `true` | Column comments become `///` doc comments |
+| `table_prefix` | `String` | `""` | Removed from table names before naming models |
+| `except` | `Vec<String>` | see below | Tables that get no model |
+| `exclude_columns` | `Vec<String>` | `[]` | Columns left out of every model: an exact name, or `/regex/flags` |
+| `exclude_factories` | `Vec<String>` | `users`, `jobs`, `job_batches`, `failed_jobs` | Tables that get no factory |
+| `exclude_relationships` | `HashMap<String, Vec<String>>` | `{}` | `table => [related tables]` whose relationships aren't generated |
+| `morphs` | `HashMap<String, String>` | `{}` | `table => morph name`: the table is a parent of every `<name>_type` / `<name>_id` pair |
+| `morph_names` | `HashMap<String, String>` | `{}` | `table => stored morph value`, for databases written by PHP Laravel |
+| `column_types` | `HashMap<String, String>` | `{}` | `"table.column" => Rust type` |
 
-### Polymorphic relationships
+### except
 
-With these tables:
+The default list skips the PHP package's defaults and the tables Laravel Rust creates for itself:
 
-```
-posts:  id, name
-users:  id, name
-images: id, url, imageable_id, imageable_type
-```
+- `migrations`, `failed_jobs`, `password_resets`, `password_reset_tokens`, `personal_access_tokens`
+- `cache`, `cache_locks`, `jobs`, `job_batches`, `sessions`, `features`
+- `workflow_runs`, `workflow_steps`, `workflow_waits`, `workflow_resumes`, `workflow_attributes`
 
-and `morphs = { "posts": "imageable", "users": "imageable" }`, `image.rs` gets:
+`push` to keep them, or assign a new list to replace them.
+
+### exclude_columns
+
+An entry is a column name, matched exactly in every table, or a regex between slashes with optional `i`, `m`, `s` and `x` flags:
 
 ```rust
-#[morph]
-pub enum Imageable {
-    Post(Post),
-    User(User),
-}
-
-// in Image:
-    pub imageable_type: MorphType<Imageable>,
-    #[morph_to]
-    pub imageable: MorphTo<Imageable>,
+models.exclude_columns = vec!["deleted_at".into(), "/^legacy_/i".into()];
 ```
 
-`Post` and `User` each get `#[morph_many(Image::imageable)] pub images: MorphMany<Image>`.
+The key column is never excluded. An invalid regex is matched as a plain name, with a warning.
 
-Laravel Rust stores the snake_case model name (`post`) in `imageable_type`, while PHP Laravel stores the class name (`App\Models\Post`). If the database was written by a PHP app, set `morph_names = { "posts": "App\\Models\\Post" }` so the model gets `#[model(morph = "App\\Models\\Post")]`.
+### exclude_relationships
 
-### Column types
+`table => [related tables]`, where `table` holds the foreign keys. Every foreign key from `table` to one of the related tables is ignored, with every relationship it would give: `"posts" => ["types"]` drops `Post.type`, `Type.posts`, and the `belongs_to_many` relationships running through `posts` to `types`.
 
-`column_types` picks the Rust type of any column. It replaces the PHP package's `enums_casting`, `json_casting`, `uuids` and `ulids` options:
+```rust
+models.exclude_relationships.insert("posts".into(), vec!["types".into()]);
+```
 
-- `"users.id" => "Uuid"` or `"Ulid"`: the key is generated on create
-- `"users.plan" => "crate::enums::Plan"`: an enum you wrote with `#[derive(Enum)]`
-- `"users.preferences" => "crate::models::Preferences"`: a struct with `#[derive(db::Json)]`
+### column_types
 
-Without an override:
-- every integer is `i64`, except a foreign key, which takes the type of the key it references. A new app's starter `User` has a `u64` key, so `user_id` columns become `u64`
-- `datetime` and `timestamp` columns are `Timestamp`, read as UTC like Laravel Rust and PHP Laravel's default do (map a column to `civil::DateTime` if yours are stored in local time)
-- `password` is `PasswordHash` and `remember_token` is `RememberToken`, both hidden from JSON with `#[serde(skip)]`
-- a column type without a mapping becomes `String`, with a warning
+`"table.column" => Rust type` sets the type of any column, including keys and foreign keys. It replaces the PHP package's `enums_casting`, `json_casting`, `uuids` and `ulids` options:
 
-Names that wouldn't compile are adjusted:
-- A table whose model name clashes with the prelude or the generated imports gets a `Model` suffix (`options` gives `OptionModel`).
-- Keyword names become raw identifiers (`types` gives `mod r#type;`, and a `type_id` relationship becomes `r#type`).
+| Entry | Gives |
+| --- | --- |
+| `"users.id" => "Uuid"` or `"Ulid"` | A Uuid or Ulid key, generated by the framework on create |
+| `"users.plan" => "crate::enums::Plan"` | An enum you wrote with `#[derive(Enum)]` |
+| `"users.preferences" => "crate::models::Preferences"` | A struct with `#[derive(db::Json)]` |
+| `"events.starts_at" => "civil::DateTime"` | A local date-time instead of a UTC `Timestamp` |
 
-## Not ported from the PHP package
+`Uuid`, `Ulid`, `Decimal`, `Timestamp`, `civil::*`, `IpAddr`, `PasswordHash` and `RememberToken` are imported for you. Any other type needs a full path, like `crate::enums::Plan`. A foreign key that references a re-typed key takes the new type too.
+
+## Multiple connections and schemas
+
+`-c` reads another connection from your database config. Its models get `#[model(connection = "reporting")]`, so they always query it. Models on the default connection get no attribute, so `db::using_connection` (tenancy, tests) keeps working for them.
+
+`-s` reads one Postgres schema or one MySQL/MariaDB database. The framework only lists the schemas in Postgres' `search_path` and the current MySQL/MariaDB database.
+
+Every run writes to the same `path`, so runs with `-c` or `-s` never delete stale files: another connection's models would look stale.
+
+## Warnings
+
+Warnings are printed before the files are written. None of them stop the run.
+
+| Warning | Meaning |
+| --- | --- |
+| `Skipped <table>: a model needs a single-column primary key.` | The table has no primary key, or a composite one |
+| ``Skipped view <view>: a model needs an `id` column.`` | With `views` on, a view without `id` |
+| ``<table>.<column>: no Rust type for `<type>`, using String.`` | Add a `column_types` entry for it |
+| ``exclude_columns: `<entry>` is not a valid regex (...), matching it exactly.`` | Fix the pattern |
+| `Skipped <Model>.<relation>: <Target> has no model.` | The related table is in `except` or has no key |
+| `Skipped <Model>.<relation>: its column <column> is excluded.` | The foreign key is in `exclude_columns` |
+| `Skipped <Model>.<relation>: the name is already taken.` | A field or another relationship has that name |
+| `Skipped <Model>.<morph>: its parents have different key types (...).` | The `morphs` parents of one child need the same key type |
+| `<Model> would get <kind> <name>` | `<Model>` is a file you took over: add the relationship by hand if you want it |
+
+## Differences from the PHP package
+
+Fixed:
+- Relationship names strip only the `_id` suffix: `video_id` gives `video`, not `veo`.
+- Conventional pivots are compared with singular names, so `post_tag` gives `Post` a `tags` relationship.
+- `belongs_to_many` uses the pivot's own foreign-key columns.
+
+Changed for Rust:
+- There are no base classes. Generated files are marked, and your code lives in separate `impl` blocks or in files you took over.
+- A run whose output doesn't compile is rolled back.
+- `column_types` replaces `enums_casting`, `json_casting`, `uuids` and `ulids`.
+- Polymorphic parents come from `morphs`, plus `morph_names` for databases written by PHP Laravel.
+
+Not ported:
 
 | PHP option | Why |
 | --- | --- |
@@ -185,16 +568,32 @@ Names that wouldn't compile are adjusted:
 | `uri_casting` | Laravel Rust has no URI type |
 | SQL Server | Laravel Rust doesn't support it |
 
-Tables without a single-column primary key (most pivot tables) get no model, because a Laravel Rust model needs exactly one key. They still produce `belongs_to_many` relationships.
+## Known limitations
 
-## Testing
+- Tables with a composite primary key, or none, get no model.
+- Foreign keys spanning several columns produce no relationship.
+- Postgres arrays and other unusual types may map to their element type, or to `String` with a warning. Check them, and set `column_types`.
+- Two tables that give the same model name (`post` and `posts`) write the same file. Rename one with `table_prefix`, or add one to `except`.
+- Two models whose factories require each other (`a.b_id NOT NULL` and `b.a_id NOT NULL`) recurse when used. Replace one parent factory with an id in your seeder.
+- `-t` on a table whose file you took over reports that there are no tables.
+- A key type is read from a hand-written model with a line-based match (`pub id: u64,`). A key declared across several lines falls back to the database type, and the compile check reports any mismatch.
+- Pressing Ctrl-C during the compile check leaves the new files in place.
+
+## Development
 
 ```bash
 cargo test --features sqlite
 cargo test --features sqlite --test compile -- --ignored   # compiles the generated models against laravel-rust
+BLESS=1 cargo test --features sqlite --test golden          # rewrites tests/golden/ after an intended output change
 ```
 
 The `sqlite` feature only exists to build this crate on its own. Apps don't need it, because their own `laravel-rust` dependency picks the driver.
+
+The golden test generates models from `tests/fixtures/schema.sql` and compares them with `tests/golden/`. The compile test builds them in a temporary crate.
+
+## Credits
+
+A port of [laravel-models-generator](https://github.com/giacomomasseron/laravel-models-generator) for PHP Laravel.
 
 ## License
 

@@ -2,7 +2,7 @@
 
 All notable changes to `laravel-models-generator` (Laravel Rust) will be documented in this file.
 
-## 0.1.0 - unreleased
+## 0.0.1 - 2026-12-03
 
 First release: a Rust port of [giacomomasseron/laravel-models-generator](https://github.com/giacomomasseron/laravel-models-generator) for [Laravel Rust](https://laravel.com/rust).
 
