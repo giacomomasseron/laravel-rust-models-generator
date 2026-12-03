@@ -176,7 +176,7 @@ mod tests {
         let mut notes = vec![];
         let mut models = build(Driver::Sqlite, &tables, config, None, &mut notes);
         if relations {
-            add_relations(&mut models, &tables, config, &HashSet::new(), &mut notes);
+            add_relations(&mut models, &tables, config, &HashSet::new(), &Default::default(), &mut notes);
             add_factories(&mut models, config, &HashSet::new());
         }
         models

@@ -159,7 +159,7 @@ mod tests {
         let tables = tables();
         let mut notes = vec![];
         let mut models = build(Driver::Sqlite, &tables, config, None, &mut notes);
-        add_relations(&mut models, &tables, config, &HashSet::new(), &mut notes);
+        add_relations(&mut models, &tables, config, &HashSet::new(), &Default::default(), &mut notes);
         add_factories(&mut models, config, &HashSet::new());
         models
     }
@@ -202,7 +202,7 @@ mod tests {
         let mut notes = vec![];
         let hand_owned: HashSet<String> = ["User".to_string()].into();
         let mut models = build(Driver::Sqlite, &tables, &config, None, &mut notes);
-        add_relations(&mut models, &tables, &config, &hand_owned, &mut notes);
+        add_relations(&mut models, &tables, &config, &hand_owned, &Default::default(), &mut notes);
         add_factories(&mut models, &config, &hand_owned);
         assert_eq!(get(factory(&models, "Post"), "author").expr, "User::factory()");
     }

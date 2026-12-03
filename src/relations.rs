@@ -2,7 +2,7 @@
 //! its has_many inverse, belongs_to_many through any table with foreign keys to two other tables,
 //! and morph_to / morph_many from `<name>_type` + `<name>_id` columns and the `morphs` config.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use laravel::str::Str;
 
@@ -21,8 +21,19 @@ struct Link<'a> {
 }
 
 /// Adds relationships to `models`. `hand_owned` names models whose file the user owns: they are
-/// valid targets, and relationships they would get are reported in `notes` instead.
-pub fn add_relations(models: &mut [Model], tables: &[TableSchema], config: &Config, hand_owned: &HashSet<String>, notes: &mut Vec<String>) {
+/// valid targets, and relationships they would get are reported in `notes` instead. `key_types`
+/// holds the key field types read from hand-owned files.
+///
+/// A belongs_to's foreign-key field takes its target's key type (unless `column_types` sets it),
+/// since the framework only accepts a foreign key of exactly the key's type.
+pub fn add_relations(
+    models: &mut [Model],
+    tables: &[TableSchema],
+    config: &Config,
+    hand_owned: &HashSet<String>,
+    key_types: &HashMap<String, String>,
+    notes: &mut Vec<String>,
+) {
     let model_of = |table: &str| naming::model_name(table, &config.table_prefix);
     let known: HashSet<String> = models.iter().map(|m| m.name.clone()).chain(hand_owned.iter().cloned()).collect();
     let key_of = |table: &str| tables.iter().find(|t| t.name == table).and_then(|t| t.primary_key.first()).map(String::as_str);
@@ -45,6 +56,7 @@ pub fn add_relations(models: &mut [Model], tables: &[TableSchema], config: &Conf
     let relation = |kind, name: String, target: String, optional, args| Relation { kind, name, target, optional, args, morph_source: None };
 
     // belongs_to
+    let mut retype = vec![];
     for link in &links {
         let (owner, target) = (model_of(link.table), model_of(link.foreign_table));
         let name = naming::belongs_to_name(link.local, link.foreign_column, link.foreign_table);
@@ -66,7 +78,21 @@ pub fn add_relations(models: &mut [Model], tables: &[TableSchema], config: &Conf
         if key_of(link.foreign_table) != Some(link.foreign_column) {
             args.push(("owner_key", link.foreign_column.to_owned()));
         }
+        let key_type = models
+            .iter()
+            .find(|m| m.name == target)
+            .and_then(|m| m.fields.iter().find(|f| f.is_key))
+            .map(|f| f.ty.clone())
+            .or_else(|| key_types.get(&target).cloned());
+        if let Some(ty) = key_type.filter(|_| !config.column_types.contains_key(&format!("{}.{}", link.table, link.local))) {
+            retype.push((owner.clone(), link.local, ty));
+        }
         pending.push((owner, relation(RelationKind::BelongsTo, name, target, link.nullable, args)));
+    }
+    for (owner, column, ty) in retype {
+        if let Some(field) = models.iter_mut().find(|m| m.name == owner).and_then(|m| m.fields.iter_mut().find(|f| f.column == column)) {
+            field.ty = ty;
+        }
     }
 
     // has_many, the inverse of each belongs_to
@@ -166,7 +192,7 @@ pub fn add_relations(models: &mut [Model], tables: &[TableSchema], config: &Conf
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
 
     use super::*;
     use crate::model::fixtures::tables;
@@ -180,11 +206,14 @@ mod tests {
         config
     }
     fn run(config: &Config, hand_owned: &[&str]) -> (Vec<Model>, Vec<String>) {
+        run_with_keys(config, hand_owned, &HashMap::new())
+    }
+    fn run_with_keys(config: &Config, hand_owned: &[&str], key_types: &HashMap<String, String>) -> (Vec<Model>, Vec<String>) {
         let tables = tables();
         let mut notes = vec![];
         let mut models = build(Driver::Sqlite, &tables, config, None, &mut notes);
         let hand_owned: HashSet<String> = hand_owned.iter().map(|s| s.to_string()).collect();
-        add_relations(&mut models, &tables, config, &hand_owned, &mut notes);
+        add_relations(&mut models, &tables, config, &hand_owned, key_types, &mut notes);
         (models, notes)
     }
     fn model<'a>(models: &'a [Model], name: &str) -> &'a Model {
@@ -280,6 +309,43 @@ mod tests {
         let (m, notes) = run(&config, &["User"]);
         assert_eq!(rel(&m, "Post", "author").target, "User");
         assert!(notes.iter().any(|n| n == "User would get has_many posts_as_author"), "{notes:?}");
+    }
+
+    #[test]
+    fn fk_takes_hand_owned_key_type() {
+        let mut config = morph_config();
+        config.except.push("users".into());
+        let key_types = HashMap::from([("User".to_string(), "u64".to_string())]);
+        let (m, _) = run_with_keys(&config, &["User"], &key_types);
+        let post = model(&m, "Post");
+        let ty = |column: &str| post.fields.iter().find(|f| f.column == column).unwrap().ty.clone();
+        assert_eq!((ty("author_id"), ty("editor_id"), ty("parent_id")), ("u64".into(), "u64".into(), "i64".into()));
+    }
+
+    #[test]
+    fn fk_takes_generated_key_type_unless_overridden() {
+        let mut tables = tables();
+        let documents = tables.iter().position(|t| t.name == "documents").unwrap();
+        tables[documents].columns.push(crate::model::fixtures::col("owner_id", "INTEGER"));
+        let posts = tables.iter().position(|t| t.name == "posts").unwrap();
+        tables[posts].columns.push(crate::model::fixtures::null("document_uuid", "VARCHAR(36)"));
+        tables[posts].foreign_keys.push(crate::schema::ForeignKeySchema {
+            columns: vec!["document_uuid".into()],
+            foreign_table: "documents".into(),
+            foreign_columns: vec!["uuid".into()],
+        });
+        let mut config = morph_config();
+        config.column_types.insert("documents.uuid".into(), "Uuid".into());
+        let mut notes = vec![];
+        let mut models = build(Driver::Sqlite, &tables, &config, None, &mut notes);
+        add_relations(&mut models, &tables, &config, &HashSet::new(), &HashMap::new(), &mut notes);
+        let post = model(&models, "Post");
+        assert_eq!(post.fields.iter().find(|f| f.column == "document_uuid").unwrap().ty, "Uuid");
+
+        config.column_types.insert("posts.document_uuid".into(), "String".into());
+        let mut models = build(Driver::Sqlite, &tables, &config, None, &mut notes);
+        add_relations(&mut models, &tables, &config, &HashSet::new(), &HashMap::new(), &mut notes);
+        assert_eq!(model(&models, "Post").fields.iter().find(|f| f.column == "document_uuid").unwrap().ty, "String");
     }
 
     #[test]

@@ -1,8 +1,10 @@
 //! Ties the steps together: tables in, a [`Plan`] of file writes and deletes out.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+
+use regex::Regex;
 
 use crate::Config;
 use crate::schema::TableSchema;
@@ -32,11 +34,15 @@ pub fn plan(driver: Driver, tables: &[TableSchema], config: &Config, options: &O
     // Models whose file has no marker belong to the user: never written, still valid targets.
     let mut hand_owned = HashSet::new();
     let mut hand_owned_factories = HashSet::new();
+    let mut key_types = HashMap::new();
     for table in tables {
         let name = naming::model_name(&table.name, &config.table_prefix);
         if let Some(contents) = read(&naming::file_stem(&name)).filter(|c| !is_generated(c)) {
             if contents.contains("#[factory(") {
                 hand_owned_factories.insert(name.clone());
+            }
+            if let Some(ty) = table.primary_key.first().and_then(|key| field_type(&contents, &naming::field_ident(key).0)) {
+                key_types.insert(name.clone(), ty);
             }
             hand_owned.insert(name);
         }
@@ -44,7 +50,7 @@ pub fn plan(driver: Driver, tables: &[TableSchema], config: &Config, options: &O
 
     let mut models = model::build(driver, tables, config, options.connection.as_deref(), &mut notes);
     models.retain(|m| !hand_owned.contains(&m.name));
-    relations::add_relations(&mut models, tables, config, &hand_owned, &mut notes);
+    relations::add_relations(&mut models, tables, config, &hand_owned, &key_types, &mut notes);
     if options.factories {
         factory::add_factories(&mut models, config, &hand_owned_factories);
     }
@@ -80,6 +86,15 @@ pub fn plan(driver: Driver, tables: &[TableSchema], config: &Config, options: &O
     writes.push((mod_path.clone(), mod_rs(fs::read_to_string(&mod_path).ok().as_deref(), &written, state)));
 
     Ok(Plan { writes, deletes, notes })
+}
+
+/// The declared type of `pub <field>: <type>,` in a hand-written model.
+///
+/// shortcut: a line-based match, not a Rust parser; a key declared across lines is missed and
+/// falls back to the database type (the compile check then reports any mismatch).
+fn field_type(contents: &str, field: &str) -> Option<String> {
+    let pattern = Regex::new(&format!(r"(?m)^\s*pub\s+{}\s*:\s*([^,\n]+),", regex::escape(field))).ok()?;
+    pattern.captures(contents).map(|c| c[1].trim().to_owned())
 }
 
 #[cfg(test)]
@@ -122,6 +137,18 @@ pub(crate) mod tests {
         assert!(content(&plan, "post.rs").contains("BelongsTo<User>"));
         assert!(plan.notes.iter().any(|n| n.starts_with("User would get")), "{:?}", plan.notes);
         assert!(!content(&plan, "mod.rs").contains("mod user;"));
+    }
+
+    #[test]
+    fn hand_owned_key_type_is_read_from_file() {
+        let dir = temp_path("key-type");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("user.rs"), "#[model]\n#[derive(Authenticatable)]\npub struct User {\n    pub id: u64,\n    pub name: String,\n}\n").unwrap();
+        let plan = plan(Driver::Sqlite, &tables(), &Config::default(), &options(None), &dir).unwrap();
+        let post = content(&plan, "post.rs");
+        assert!(post.contains("    pub author_id: u64,\n"), "{post}");
+        assert!(post.contains("    pub editor_id: Option<u64>,\n"), "{post}");
+        assert!(post.contains("    pub parent_id: i64,\n"), "{post}");
     }
 
     #[test]
