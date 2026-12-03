@@ -17,9 +17,11 @@ async fn sqlite_fixture_matches_golden() {
 
     let mut config = Config::default();
     config.connection = false;
-    config.exclude_factories.clear();
+    config.exclude_factories = vec!["options".into()];
+    config.exclude_columns = vec!["created_by".into()];
     config.morphs.insert("posts".into(), "commentable".into());
     config.morphs.insert("videos".into(), "commentable".into());
+    config.morphs.insert("options".into(), "imageable".into());
     config.column_types.insert("documents.uuid".into(), "Uuid".into());
 
     let dir = common::temp_dir("golden");

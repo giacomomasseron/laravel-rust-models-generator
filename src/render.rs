@@ -91,7 +91,7 @@ pub fn model_file(model: &Model) -> String {
 
 /// The `mod.rs` lines that declare and export the model (and its factory).
 pub fn mod_lines(model: &Model) -> String {
-    let stem = &model.stem;
+    let stem = crate::naming::module_ident(&model.stem);
     match model.factory {
         Some(_) => format!("mod {stem};\npub use {stem}::{{{0}, {0}Factory}};", model.name),
         None => format!("mod {stem};\npub use {stem}::{};", model.name),
@@ -239,6 +239,14 @@ mod tests {
         config.column_types.insert("documents.uuid".into(), "Uuid".into());
         let document = file(&models(&config, true), "Document");
         assert!(document.contains("    fn definition(_fake: &mut Faker) -> impl IntoCreate<Document> {\n        create!(Document {})\n    }\n"), "{document}");
+    }
+
+    #[test]
+    fn mod_lines_escape_keyword_modules() {
+        let tables = vec![crate::model::fixtures::table("types", vec![crate::model::fixtures::col("id", "INTEGER")], &["id"], vec![])];
+        let models = build(Driver::Sqlite, &tables, &Config::default(), None, &mut vec![]);
+        assert_eq!(models[0].stem, "type");
+        assert_eq!(mod_lines(&models[0]), "mod r#type;\npub use r#type::Type;");
     }
 
     #[test]

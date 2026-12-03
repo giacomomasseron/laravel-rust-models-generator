@@ -209,7 +209,7 @@ impl ColumnFilter {
     }
 }
 
-/// The tables of `tests/fixtures/schema.sql`, as SQLite reports them.
+/// The core tables of `tests/fixtures/schema.sql`, as SQLite reports them.
 #[cfg(test)]
 pub(crate) mod fixtures {
     use crate::schema::{ColumnSchema, ForeignKeySchema, TableSchema};

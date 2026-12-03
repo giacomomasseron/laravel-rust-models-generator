@@ -9,7 +9,7 @@ use regex::Regex;
 use crate::Config;
 use crate::schema::TableSchema;
 use crate::types::Driver;
-use crate::write::{FileState, Plan, is_generated, mod_rs};
+use crate::write::{FileState, Plan, is_generated, mod_rs, read};
 use crate::{factory, model, naming, relations, render};
 
 /// The PHP package's message, kept for its users.
@@ -28,7 +28,9 @@ pub struct Options {
 
 /// Everything to write and delete in `dir` (the models directory). Reads `dir`, never writes it.
 pub fn plan(driver: Driver, tables: &[TableSchema], config: &Config, options: &Options, dir: &Path) -> Result<Plan, String> {
-    let read = |stem: &str| fs::read_to_string(dir.join(format!("{stem}.rs"))).ok();
+    // Lossy, so a hand-written file that isn't UTF-8 still counts as the user's.
+    let read_file = |path: &Path| Ok::<_, String>(read(path)?.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()));
+    let read = |stem: &str| read_file(&dir.join(format!("{stem}.rs")));
     let mut notes = vec![];
 
     // Models whose file has no marker belong to the user: never written, still valid targets.
@@ -37,7 +39,7 @@ pub fn plan(driver: Driver, tables: &[TableSchema], config: &Config, options: &O
     let mut key_types = HashMap::new();
     for table in tables {
         let name = naming::model_name(&table.name, &config.table_prefix);
-        if let Some(contents) = read(&naming::file_stem(&name)).filter(|c| !is_generated(c)) {
+        if let Some(contents) = read(&naming::file_stem(&name))?.filter(|c| !is_generated(c)) {
             if contents.contains("#[factory(") {
                 hand_owned_factories.insert(name.clone());
             }
@@ -67,7 +69,7 @@ pub fn plan(driver: Driver, tables: &[TableSchema], config: &Config, options: &O
             let path = entry.path();
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
             let stale = path.extension().is_some_and(|e| e == "rs") && stem != "mod" && !current.contains(stem);
-            if stale && fs::read_to_string(&path).is_ok_and(|c| is_generated(&c)) {
+            if stale && read_file(&path)?.is_some_and(|c| is_generated(&c)) {
                 deletes.push(path);
             }
         }
@@ -76,14 +78,16 @@ pub fn plan(driver: Driver, tables: &[TableSchema], config: &Config, options: &O
 
     let mut writes: Vec<_> = to_write.iter().map(|m| (dir.join(format!("{}.rs", m.stem)), render::model_file(m))).collect();
     let written: Vec<(String, String)> = to_write.iter().map(|m| (m.stem.clone(), render::mod_lines(m))).collect();
+    // Every file was read above already, so a read error here can only be a race: treat it as the user's.
     let state = |stem: &str| match read(stem) {
         _ if deletes.iter().any(|d| d.file_stem().is_some_and(|s| s == stem)) => FileState::Missing,
-        None => FileState::Missing,
-        Some(contents) if is_generated(&contents) => FileState::Generated,
-        Some(_) => FileState::HandOwned,
+        Ok(None) => FileState::Missing,
+        Ok(Some(contents)) if is_generated(&contents) => FileState::Generated,
+        Ok(Some(_)) | Err(_) => FileState::HandOwned,
     };
     let mod_path = dir.join("mod.rs");
-    writes.push((mod_path.clone(), mod_rs(fs::read_to_string(&mod_path).ok().as_deref(), &written, state)));
+    let existing = read_file(&mod_path)?;
+    writes.push((mod_path, mod_rs(existing.as_deref(), &written, state)?));
 
     Ok(Plan { writes, deletes, notes })
 }
@@ -149,6 +153,27 @@ pub(crate) mod tests {
         assert!(post.contains("    pub author_id: u64,\n"), "{post}");
         assert!(post.contains("    pub editor_id: Option<u64>,\n"), "{post}");
         assert!(post.contains("    pub parent_id: i64,\n"), "{post}");
+    }
+
+    #[test]
+    fn non_utf8_hand_written_file_is_not_overwritten() {
+        let dir = temp_path("latin1");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("post.rs"), b"// caff\xe8\npub struct Post;\n").unwrap();
+        let plan = plan(Driver::Sqlite, &tables(), &Config::default(), &options(None), &dir).unwrap();
+        assert!(!paths(&plan).contains(&"post.rs".to_string()), "{:?}", paths(&plan));
+    }
+
+    #[test]
+    fn unreadable_file_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_path("locked");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("post.rs"), "mine").unwrap();
+        fs::set_permissions(dir.join("post.rs"), fs::Permissions::from_mode(0o000)).unwrap();
+        let result = plan(Driver::Sqlite, &tables(), &Config::default(), &options(None), &dir);
+        fs::set_permissions(dir.join("post.rs"), fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(result.unwrap_err().contains("post.rs"));
     }
 
     #[test]

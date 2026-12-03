@@ -4,7 +4,7 @@ use laravel::hash::PasswordHash;
 use laravel::model::{BelongsToMany, Faker, HasMany, IntoCreate, create, factory, model};
 use laravel::time::Timestamp;
 
-use super::Post;
+use super::{Post, Type, Video};
 
 #[model(table = "users")]
 pub struct User {
@@ -22,8 +22,12 @@ pub struct User {
     pub posts_as_author: HasMany<Post>,
     #[has_many(foreign_key = "editor_id")]
     pub posts_as_editor: HasMany<Post>,
+    #[has_many(foreign_key = "uploader_id")]
+    pub videos: HasMany<Video>,
     #[belongs_to_many(table = "posts", foreign_join_key = "author_id", related_join_key = "parent_id")]
     pub posts_posts: BelongsToMany<Post>,
+    #[belongs_to_many(table = "posts", foreign_join_key = "author_id", related_join_key = "type_id")]
+    pub posts_types: BelongsToMany<Type>,
 }
 
 #[factory(User)]

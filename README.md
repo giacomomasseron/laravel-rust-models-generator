@@ -111,10 +111,10 @@ Application::configure()
 | Field | Default | What it does |
 | --- | --- | --- |
 | `path` | `"src/models"` (env `MODELS_GENERATOR_PATH`) | Where models are written, relative to the app root |
-| `clean` | `true` | Delete generated files whose table no longer exists. Never touches unmarked files |
+| `clean` | `true` | Delete generated files whose table no longer exists. Never touches unmarked files. Off when `-c` or `-s` is given, since another connection's models may share the directory |
 | `views` | `false` | Also generate models for views that have an `id` column |
 | `table` | `true` | Always emit `#[model(table = "..")]` |
-| `connection` | `true` | Emit `#[model(connection = "..")]` |
+| `connection` | `true` | Emit `#[model(connection = "..")]` when `-c` names a connection other than the default. Models on the default connection get no attribute, so `db::using_connection` (tenancy, tests) keeps working |
 | `comments` | `true` | Column comments become `///` doc comments |
 | `table_prefix` | `""` | Removed from table names before naming models |
 | `except` | `migrations`, `failed_jobs`, `password_resets`, `personal_access_tokens`, `password_reset_tokens`, and the framework's `cache`, `cache_locks`, `jobs`, `job_batches`, `sessions`, `features`, `workflow_*` tables | Tables that get no model |
@@ -167,6 +167,10 @@ Without an override:
 - `datetime` and `timestamp` columns are `Timestamp`, read as UTC like Laravel Rust and PHP Laravel's default do (map a column to `civil::DateTime` if yours are stored in local time)
 - `password` is `PasswordHash` and `remember_token` is `RememberToken`, both hidden from JSON with `#[serde(skip)]`
 - a column type without a mapping becomes `String`, with a warning
+
+Names that wouldn't compile are adjusted:
+- A table whose model name clashes with the prelude or the generated imports gets a `Model` suffix (`options` gives `OptionModel`).
+- Keyword names become raw identifiers (`types` gives `mod r#type;`, and a `type_id` relationship becomes `r#type`).
 
 ## Not ported from the PHP package
 

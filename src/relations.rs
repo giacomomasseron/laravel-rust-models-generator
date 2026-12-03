@@ -11,12 +11,15 @@ use crate::model::{Model, MorphEnum, Relation, RelationKind};
 use crate::naming;
 use crate::schema::TableSchema;
 
-/// A single-column foreign key whose relationship isn't excluded.
+/// A single-column foreign key whose relationship isn't excluded. Attribute arguments name
+/// fields, so the `_ident`s are the columns' field names.
 struct Link<'a> {
     table: &'a str,
     local: &'a str,
+    local_ident: String,
     foreign_table: &'a str,
     foreign_column: &'a str,
+    foreign_ident: String,
     nullable: bool,
 }
 
@@ -46,8 +49,10 @@ pub fn add_relations(
         .map(|(t, fk)| Link {
             table: &t.name,
             local: &fk.columns[0],
+            local_ident: naming::field_ident(&fk.columns[0]).0,
             foreign_table: &fk.foreign_table,
             foreign_column: &fk.foreign_columns[0],
+            foreign_ident: naming::field_ident(&fk.foreign_columns[0]).0,
             nullable: t.columns.iter().any(|c| c.name == fk.columns[0] && c.nullable),
         })
         .collect();
@@ -59,7 +64,7 @@ pub fn add_relations(
     let mut retype = vec![];
     for link in &links {
         let (owner, target) = (model_of(link.table), model_of(link.foreign_table));
-        let name = naming::belongs_to_name(link.local, link.foreign_column, link.foreign_table);
+        let name = naming::relation_ident(&naming::belongs_to_name(&link.local_ident, &link.foreign_ident, link.foreign_table));
         if !known.contains(&owner) {
             continue;
         }
@@ -72,19 +77,22 @@ pub fn add_relations(
             continue;
         }
         let mut args = vec![];
-        if link.local != format!("{name}_id") {
-            args.push(("foreign_key", link.local.to_owned()));
+        // The framework derives the default key from the field name without `r#`.
+        if link.local_ident != format!("{}_id", name.trim_start_matches("r#")) {
+            args.push(("foreign_key", link.local_ident.clone()));
         }
-        if key_of(link.foreign_table) != Some(link.foreign_column) {
-            args.push(("owner_key", link.foreign_column.to_owned()));
+        let references_key = key_of(link.foreign_table) == Some(link.foreign_column);
+        if !references_key {
+            args.push(("owner_key", link.foreign_ident.clone()));
         }
-        let key_type = models
-            .iter()
-            .find(|m| m.name == target)
-            .and_then(|m| m.fields.iter().find(|f| f.is_key))
-            .map(|f| f.ty.clone())
-            .or_else(|| key_types.get(&target).cloned());
-        if let Some(ty) = key_type.filter(|_| !config.column_types.contains_key(&format!("{}.{}", link.table, link.local))) {
+        // The foreign key's type must equal the referenced field's type exactly.
+        let target_model = models.iter().find(|m| m.name == target);
+        let referenced_type = if references_key {
+            key_type(models, key_types, &target)
+        } else {
+            target_model.and_then(|m| m.fields.iter().find(|f| f.column == link.foreign_column)).map(|f| f.ty.clone())
+        };
+        if let Some(ty) = referenced_type.filter(|_| !config.column_types.contains_key(&format!("{}.{}", link.table, link.local))) {
             retype.push((owner.clone(), link.local, ty));
         }
         pending.push((owner, relation(RelationKind::BelongsTo, name, target, link.nullable, args)));
@@ -100,21 +108,23 @@ pub fn add_relations(
         .iter()
         .map(|l| (l, model_of(l.foreign_table), model_of(l.table)))
         .filter(|(_, owner, child)| known.contains(owner) && known.contains(child))
+        // A child whose foreign-key column is excluded has no field for the relationship to use.
+        .filter(|(l, _, child)| models.iter().find(|m| m.name == *child).is_none_or(|m| m.fields.iter().any(|f| f.column == l.local)))
         .collect();
     for (link, owner, child) in &inverses {
         let collides = inverses.iter().filter(|(_, o, c)| o == owner && c == child).count() > 1;
         let parent_key = key_of(link.foreign_table).unwrap_or("id");
         let name = if collides {
-            naming::has_many_collision_name(child, link.local, parent_key)
+            naming::has_many_collision_name(child, &link.local_ident, &naming::field_ident(parent_key).0)
         } else {
             naming::has_many_name(child)
         };
         let mut args = vec![];
-        if link.local != format!("{}_id", owner.snake()) {
-            args.push(("foreign_key", link.local.to_owned()));
+        if link.local_ident != format!("{}_id", owner.snake()) {
+            args.push(("foreign_key", link.local_ident.clone()));
         }
         if parent_key != link.foreign_column {
-            args.push(("local_key", link.foreign_column.to_owned()));
+            args.push(("local_key", link.foreign_ident.clone()));
         }
         pending.push((owner.clone(), relation(RelationKind::HasMany, name, child.clone(), false, args)));
     }
@@ -125,7 +135,9 @@ pub fn add_relations(
         let own: Vec<&Link> = links.iter().filter(|l| l.table == pivot.name).collect();
         for a in &own {
             for b in &own {
-                if a.foreign_table == b.foreign_table || key_of(a.foreign_table).is_none() || key_of(b.foreign_table).is_none() {
+                // The framework joins on both models' keys, so both pivot columns must reference them.
+                let references_keys = key_of(a.foreign_table) == Some(a.foreign_column) && key_of(b.foreign_table) == Some(b.foreign_column);
+                if a.foreign_table == b.foreign_table || !references_keys {
                     continue;
                 }
                 let (owner, target) = (model_of(a.foreign_table), model_of(b.foreign_table));
@@ -153,25 +165,42 @@ pub fn add_relations(
                 .map(|p| model_of(&p.name))
                 .filter(|p| known.contains(p))
                 .collect();
-            let child = &mut models[index];
-            let Some(type_field) = child.fields.iter_mut().find(|f| f.column == column.name) else { continue };
             if parents.is_empty() {
                 continue;
             }
+            // Every parent must share the key type the `_id` column holds.
+            let mut parent_keys: Vec<String> = parents.iter().filter_map(|p| key_type(models, key_types, p)).collect();
+            parent_keys.sort();
+            parent_keys.dedup();
+            let child_name = models[index].name.clone();
+            if parent_keys.len() > 1 {
+                notes.push(format!("Skipped {child_name}.{morph}: its parents have different key types ({}).", parent_keys.join(", ")));
+                continue;
+            }
+            let id_column = format!("{morph}_id");
+            let child = &mut models[index];
+            if !child.fields.iter().any(|f| f.column == id_column) {
+                continue;
+            }
+            let Some(type_field) = child.fields.iter_mut().find(|f| f.column == column.name) else { continue };
             let enum_name = morph.studly();
             type_field.ty = format!("MorphType<{enum_name}>");
+            let retype_id = !config.column_types.contains_key(&format!("{}.{id_column}", table.name));
+            if let (Some(key), true) = (parent_keys.first(), retype_id) {
+                child.fields.iter_mut().filter(|f| f.column == id_column).for_each(|f| f.ty = key.clone());
+            }
             child.morph_enums.push(MorphEnum { name: enum_name.clone(), variants: parents.clone() });
-            let child_name = child.name.clone();
             pending.push((child_name.clone(), relation(RelationKind::MorphTo, morph.to_owned(), enum_name, column.nullable, vec![])));
             for parent in parents {
                 let mut many = relation(RelationKind::MorphMany, naming::has_many_name(&child_name), child_name.clone(), false, vec![]);
-                many.morph_source = Some(format!("{child_name}::{morph}"));
+                many.morph_source = Some(format!("{child_name}::{}", naming::relation_ident(morph)));
                 pending.push((parent, many));
             }
         }
     }
 
-    for (owner, relation) in pending {
+    for (owner, mut relation) in pending {
+        relation.name = naming::relation_ident(&relation.name);
         match models.iter_mut().find(|m| m.name == owner) {
             Some(model) => {
                 let taken = model.fields.iter().any(|f| f.ident == relation.name) || model.relations.iter().any(|r| r.name == relation.name);
@@ -190,6 +219,16 @@ pub fn add_relations(
     }
 }
 
+/// The key field type of a generated model, or of a hand-owned one as read from its file.
+fn key_type(models: &[Model], key_types: &HashMap<String, String>, name: &str) -> Option<String> {
+    models
+        .iter()
+        .find(|m| m.name == name)
+        .and_then(|m| m.fields.iter().find(|f| f.is_key))
+        .map(|f| f.ty.clone())
+        .or_else(|| key_types.get(name).cloned())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
@@ -197,6 +236,7 @@ mod tests {
     use super::*;
     use crate::model::fixtures::tables;
     use crate::model::{MorphEnum, Relation, RelationKind::*, build};
+    use crate::schema::TableSchema;
     use crate::types::Driver;
 
     fn morph_config() -> Config {
@@ -346,6 +386,109 @@ mod tests {
         let mut models = build(Driver::Sqlite, &tables, &config, None, &mut notes);
         add_relations(&mut models, &tables, &config, &HashSet::new(), &HashMap::new(), &mut notes);
         assert_eq!(model(&models, "Post").fields.iter().find(|f| f.column == "document_uuid").unwrap().ty, "String");
+    }
+
+    fn run_tables(tables: &[TableSchema], config: &Config, hand_owned: &[&str], key_types: &HashMap<String, String>) -> (Vec<Model>, Vec<String>) {
+        let mut notes = vec![];
+        let mut models = build(Driver::Sqlite, tables, config, None, &mut notes);
+        let hand_owned: HashSet<String> = hand_owned.iter().map(|s| s.to_string()).collect();
+        add_relations(&mut models, tables, config, &hand_owned, key_types, &mut notes);
+        (models, notes)
+    }
+    fn ty(models: &[Model], owner: &str, column: &str) -> String {
+        model(models, owner).fields.iter().find(|f| f.column == column).unwrap().ty.clone()
+    }
+    fn with_fk(tables: &mut [TableSchema], table: &str, column: crate::schema::ColumnSchema, foreign: (&str, &str)) {
+        let t = tables.iter_mut().find(|t| t.name == table).unwrap();
+        t.foreign_keys.push(crate::schema::ForeignKeySchema {
+            columns: vec![column.name.clone()],
+            foreign_table: foreign.0.into(),
+            foreign_columns: vec![foreign.1.into()],
+        });
+        t.columns.push(column);
+    }
+
+    #[test]
+    fn fk_to_non_key_column_keeps_its_type() {
+        use crate::model::fixtures::{col, table};
+        let mut tables = tables();
+        tables.push(table("countries", vec![col("id", "INTEGER"), col("code", "VARCHAR(2)")], &["id"], vec![]));
+        with_fk(&mut tables, "posts", col("country_code", "VARCHAR(2)"), ("countries", "code"));
+        let (m, _) = run_tables(&tables, &morph_config(), &[], &HashMap::new());
+        assert_eq!(ty(&m, "Post", "country_code"), "String");
+        assert_eq!(rel(&m, "Post", "country").args, args(&[("foreign_key", "country_code"), ("owner_key", "code")]));
+        assert_eq!(rel(&m, "Country", "posts").args, args(&[("foreign_key", "country_code"), ("local_key", "code")]));
+    }
+
+    #[test]
+    fn belongs_to_many_needs_key_references() {
+        use crate::model::fixtures::{col, table};
+        let mut tables = tables();
+        tables.push(table("countries", vec![col("id", "INTEGER"), col("code", "VARCHAR(2)")], &["id"], vec![]));
+        with_fk(&mut tables, "posts", col("country_code", "VARCHAR(2)"), ("countries", "code"));
+        let (m, _) = run_tables(&tables, &morph_config(), &[], &HashMap::new());
+        // The framework joins a many-to-many on both models' keys, so a pivot column pointing at
+        // `countries.code` can't be one.
+        assert!(!model(&m, "Post").relations.iter().any(|r| r.kind == BelongsToMany && r.target == "Country"));
+        assert!(!model(&m, "Country").relations.iter().any(|r| r.kind == BelongsToMany));
+        assert!(has(&m, "Post", "tags"));
+    }
+
+    #[test]
+    fn relation_args_use_field_idents() {
+        use crate::model::fixtures::col;
+        let mut tables = tables();
+        with_fk(&mut tables, "videos", col("uploaderId", "INTEGER"), ("users", "id"));
+        let (m, _) = run_tables(&tables, &morph_config(), &[], &HashMap::new());
+        let uploader = rel(&m, "Video", "uploader");
+        assert!(uploader.args.is_empty(), "{:?}", uploader.args);
+        assert_eq!(rel(&m, "User", "videos").args, args(&[("foreign_key", "uploader_id")]));
+    }
+
+    #[test]
+    fn morph_id_takes_parents_key_type() {
+        let mut config = Config::default();
+        config.except.push("users".into());
+        config.morphs.insert("users".into(), "commentable".into());
+        let key_types = HashMap::from([("User".to_string(), "u64".to_string())]);
+        let (m, _) = run_tables(&tables(), &config, &["User"], &key_types);
+        assert_eq!(ty(&m, "Comment", "commentable_id"), "u64");
+        assert_eq!(rel(&m, "Comment", "commentable").target, "Commentable");
+    }
+
+    #[test]
+    fn morph_with_mixed_parent_key_types_is_skipped() {
+        let mut config = morph_config();
+        config.except.push("users".into());
+        config.morphs.insert("users".into(), "commentable".into());
+        let key_types = HashMap::from([("User".to_string(), "u64".to_string())]);
+        let (m, notes) = run_tables(&tables(), &config, &["User"], &key_types);
+        assert!(!has(&m, "Comment", "commentable"));
+        assert_eq!(ty(&m, "Comment", "commentable_type"), "String");
+        assert!(!has(&m, "Post", "comments"));
+        assert!(notes.iter().any(|n| n.contains("Comment.commentable") && n.contains("key types")), "{notes:?}");
+    }
+
+    #[test]
+    fn has_many_skipped_when_child_fk_excluded() {
+        let mut config = morph_config();
+        config.exclude_columns.push("editor_id".into());
+        let (m, _) = run(&config, &[]);
+        assert!(!has(&m, "Post", "editor") && !has(&m, "User", "posts_as_editor"));
+        assert_eq!(rel(&m, "User", "posts").args, args(&[("foreign_key", "author_id")]));
+    }
+
+    #[test]
+    fn keyword_relation_names() {
+        use crate::model::fixtures::{col, null, table};
+        let mut tables = tables();
+        tables.push(table("types", vec![col("id", "INTEGER")], &["id"], vec![]));
+        tables.push(table("queries", vec![col("id", "INTEGER")], &["id"], vec![]));
+        with_fk(&mut tables, "posts", null("type_id", "INTEGER"), ("types", "id"));
+        with_fk(&mut tables, "posts", null("query_id", "INTEGER"), ("queries", "id"));
+        let (m, _) = run_tables(&tables, &morph_config(), &[], &HashMap::new());
+        assert!(rel(&m, "Post", "r#type").args.is_empty());
+        assert_eq!(rel(&m, "Post", "query_").args, args(&[("foreign_key", "query_id")]));
     }
 
     #[test]

@@ -28,10 +28,12 @@ pub enum FileState {
 /// The new `mod.rs`: `written` (stem, `mod`/`pub use` lines) replace their entries in the marked
 /// block, other block entries stay while their file is `Generated`, move just above the block
 /// when the user took the file over, and are dropped when the file is gone. Text outside the
-/// block is kept as is.
-pub fn mod_rs(existing: Option<&str>, written: &[(String, String)], state: impl Fn(&str) -> FileState) -> String {
-    let existing = existing.unwrap_or_default();
-    let (mut before, block, after) = split_block(existing);
+/// block is kept as is, and so are CRLF line endings. A start marker without an end marker is an
+/// error, since guessing where the block ends could drop the user's lines.
+pub fn mod_rs(existing: Option<&str>, written: &[(String, String)], state: impl Fn(&str) -> FileState) -> Result<String, String> {
+    let crlf = existing.is_some_and(|e| e.contains("\r\n"));
+    let existing = existing.unwrap_or_default().replace("\r\n", "\n");
+    let (mut before, block, after) = split_block(&existing)?;
 
     let mut entries: BTreeMap<String, String> = parse_block(block);
     let mut moved = String::new();
@@ -69,21 +71,31 @@ pub fn mod_rs(existing: Option<&str>, written: &[(String, String)], state: impl 
     out.push_str(BLOCK_END);
     out.push('\n');
     out.push_str(after);
-    out
+    Ok(if crlf { out.replace('\n', "\r\n") } else { out })
 }
 
 /// (text before the block, the block's inner lines, text after it). Without a block, everything
 /// is "before".
-fn split_block(text: &str) -> (String, &str, &str) {
-    let start = text.find(&format!("{BLOCK_START}\n"));
-    let end = start.and_then(|s| text[s..].find(&format!("{BLOCK_END}\n")).map(|e| s + e));
-    match (start, end) {
-        (Some(start), Some(end)) => {
-            let inner = &text[start + BLOCK_START.len() + 1..end];
-            (text[..start].to_owned(), inner, &text[end + BLOCK_END.len() + 1..])
+fn split_block(text: &str) -> Result<(String, &str, &str), String> {
+    let Some((start, inner)) = find_line(text, BLOCK_START, 0) else {
+        return Ok((text.to_owned(), "", ""));
+    };
+    let Some((end, after)) = find_line(text, BLOCK_END, inner) else {
+        return Err(format!("mod.rs has `{BLOCK_START}` but no `{BLOCK_END}` line. Fix it by hand and run again."));
+    };
+    Ok((text[..start].to_owned(), &text[inner..end], &text[after..]))
+}
+
+/// The byte range of the first line at or after `from` that is exactly `marker`.
+fn find_line(text: &str, marker: &str, from: usize) -> Option<(usize, usize)> {
+    let mut position = from;
+    for line in text[from..].split_inclusive('\n') {
+        if line.trim_end() == marker {
+            return Some((position, position + line.len()));
         }
-        _ => (text.to_owned(), "", ""),
+        position += line.len();
     }
+    None
 }
 
 /// Block lines grouped by the `mod <stem>;` line that starts each entry.
@@ -91,9 +103,11 @@ fn parse_block(block: &str) -> BTreeMap<String, String> {
     let mut entries = BTreeMap::new();
     let mut current: Option<(String, String)> = None;
     for line in block.lines() {
-        if let Some(stem) = line.strip_prefix("mod ").and_then(|l| l.strip_suffix(';')) {
+        let declaration = line.trim();
+        let declaration = declaration.strip_prefix("pub ").unwrap_or(declaration);
+        if let Some(stem) = declaration.strip_prefix("mod ").and_then(|l| l.strip_suffix(';')) {
             entries.extend(current.take());
-            current = Some((stem.to_owned(), line.to_owned()));
+            current = Some((stem.trim_start_matches("r#").to_owned(), line.to_owned()));
         } else if let Some((_, lines)) = current.as_mut() {
             lines.push('\n');
             lines.push_str(line);
@@ -115,7 +129,7 @@ pub struct Plan {
 /// it was (files the plan created are removed), so a bad run never leaves the app uncompilable.
 pub fn apply(plan: &Plan, check: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     let touched = plan.writes.iter().map(|(path, _)| path).chain(&plan.deletes);
-    let snapshots: Vec<(&PathBuf, Option<Vec<u8>>)> = touched.map(|path| (path, fs::read(path).ok())).collect();
+    let snapshots = touched.map(|path| Ok((path, read(path)?))).collect::<Result<Vec<_>, String>>()?;
 
     let result = (|| {
         for (path, contents) in &plan.writes {
@@ -139,6 +153,16 @@ pub fn apply(plan: &Plan, check: impl FnOnce() -> Result<(), String>) -> Result<
         }
     }
     result
+}
+
+/// A file's bytes, `None` when it doesn't exist. Any other error stops the run, so an unreadable
+/// file is never mistaken for a missing one (and overwritten, or deleted on rollback).
+pub fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io_error(path, error)),
+    }
 }
 
 fn io_error(path: &Path, error: std::io::Error) -> String {
@@ -176,30 +200,30 @@ mod tests {
 
     #[test]
     fn mod_rs_creates_when_missing() {
-        let out = mod_rs(None, &[written("post")], |_| FileState::Missing);
+        let out = mod_rs(None, &[written("post")], |_| FileState::Missing).unwrap();
         assert_eq!(out, block("mod post;\npub use post::POST;\n"));
     }
 
     #[test]
     fn mod_rs_appends_block_preserving_content() {
         let existing = "mod user;\npub use user::{User, UserFactory};\n";
-        let out = mod_rs(Some(existing), &[written("post")], |_| FileState::Missing);
+        let out = mod_rs(Some(existing), &[written("post")], |_| FileState::Missing).unwrap();
         assert!(out.starts_with(existing), "{out}");
         assert!(out.ends_with(&block("mod post;\npub use post::POST;\n")), "{out}");
-        assert_eq!(mod_rs(Some(&out), &[written("post")], |_| FileState::Generated), out, "not idempotent");
+        assert_eq!(mod_rs(Some(&out), &[written("post")], |_| FileState::Generated).unwrap(), out, "not idempotent");
     }
 
     #[test]
     fn mod_rs_keeps_unwritten_generated_stems() {
         let existing = block("mod post;\npub use post::POST;\nmod tag;\npub use tag::TAG;\n");
-        let out = mod_rs(Some(&existing), &[written("post")], |_| FileState::Generated);
+        let out = mod_rs(Some(&existing), &[written("post")], |_| FileState::Generated).unwrap();
         assert_eq!(out, existing);
     }
 
     #[test]
     fn mod_rs_sorts_and_overlays() {
         let existing = block("mod tag;\npub use tag::OLD;\n");
-        let out = mod_rs(Some(&existing), &[written("tag"), written("comment")], |_| FileState::Generated);
+        let out = mod_rs(Some(&existing), &[written("tag"), written("comment")], |_| FileState::Generated).unwrap();
         assert_eq!(out, block("mod comment;\npub use comment::COMMENT;\nmod tag;\npub use tag::TAG;\n"));
     }
 
@@ -207,19 +231,56 @@ mod tests {
     fn mod_rs_moves_taken_over_files_out() {
         let existing = format!("mod user;\n\n{}", block("mod post;\npub use post::POST;\nmod tag;\npub use tag::TAG;\n"));
         let state = |stem: &str| if stem == "tag" { FileState::HandOwned } else { FileState::Generated };
-        let out = mod_rs(Some(&existing), &[written("post")], state);
+        let out = mod_rs(Some(&existing), &[written("post")], state).unwrap();
         let (before, inside) = out.split_once(BLOCK_START).unwrap();
         assert!(before.starts_with("mod user;\n"), "{out}");
         assert!(before.contains("mod tag;\npub use tag::TAG;\n"), "{out}");
         assert!(!inside.contains("tag"), "{out}");
-        assert_eq!(mod_rs(Some(&out), &[written("post")], state), out, "not idempotent");
+        assert_eq!(mod_rs(Some(&out), &[written("post")], state).unwrap(), out, "not idempotent");
+    }
+
+    #[test]
+    fn mod_rs_reads_raw_module_names() {
+        let existing = block("mod r#type;\npub use r#type::Type;\n");
+        let out = mod_rs(Some(&existing), &[], |stem| if stem == "type" { FileState::Generated } else { FileState::Missing }).unwrap();
+        assert_eq!(out, existing);
+    }
+
+    #[test]
+    fn mod_rs_handles_crlf() {
+        let existing = block("mod post;\npub use post::POST;\n").replace('\n', "\r\n");
+        let out = mod_rs(Some(&existing), &[written("post")], |_| FileState::Generated).unwrap();
+        assert_eq!(out.matches(BLOCK_START).count(), 1, "{out:?}");
+        assert_eq!(out, existing);
+    }
+
+    #[test]
+    fn mod_rs_handles_missing_final_newline() {
+        let existing = block("mod post;\npub use post::POST;\n");
+        let out = mod_rs(Some(existing.trim_end()), &[written("post")], |_| FileState::Generated).unwrap();
+        assert_eq!(out, existing);
+    }
+
+    #[test]
+    fn mod_rs_rejects_unterminated_block() {
+        let existing = format!("{BLOCK_START}\nmod post;\n");
+        let error = mod_rs(Some(&existing), &[written("post")], |_| FileState::Generated).unwrap_err();
+        assert!(error.contains("mod.rs") && error.contains(BLOCK_END), "{error}");
+    }
+
+    #[test]
+    fn mod_rs_accepts_pub_mod() {
+        let existing = block("pub mod post;\npub use post::POST;\nmod tag;\npub use tag::TAG;\n");
+        assert_eq!(mod_rs(Some(&existing), &[], |_| FileState::Generated).unwrap(), existing);
+        let out = mod_rs(Some(&existing), &[written("post")], |_| FileState::Generated).unwrap();
+        assert_eq!(out.matches("mod post;").count(), 1, "{out}");
     }
 
     #[test]
     fn mod_rs_drops_missing() {
         let existing = block("mod post;\npub use post::POST;\nmod tag;\npub use tag::TAG;\n");
         let state = |stem: &str| if stem == "tag" { FileState::Missing } else { FileState::Generated };
-        let out = mod_rs(Some(&existing), &[], state);
+        let out = mod_rs(Some(&existing), &[], state).unwrap();
         assert_eq!(out, block("mod post;\npub use post::POST;\n"));
     }
 }
@@ -261,6 +322,22 @@ mod apply_tests {
         apply(&plan, || Ok(())).unwrap();
         assert_eq!(fs::read_to_string(dir.join("post.rs")).unwrap(), "new post");
         assert_eq!(fs::read_to_string(dir.join("tag.rs")).unwrap(), "new tag");
+    }
+
+    #[test]
+    fn apply_refuses_when_a_target_is_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_path("unreadable");
+        fs::create_dir_all(&dir).unwrap();
+        let locked = dir.join("locked.rs");
+        fs::write(&locked, "mine").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let plan = Plan { writes: vec![(dir.join("post.rs"), "new".into())], deletes: vec![locked.clone()], notes: vec![] };
+        let error = apply(&plan, || Ok(())).unwrap_err();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(error.contains("locked.rs"), "{error}");
+        assert_eq!(fs::read_to_string(&locked).unwrap(), "mine");
+        assert!(!dir.join("post.rs").exists());
     }
 
     #[test]

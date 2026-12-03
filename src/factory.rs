@@ -3,8 +3,7 @@
 
 use std::collections::HashSet;
 
-use laravel::str::Str;
-
+use crate::naming;
 use crate::Config;
 use crate::model::{FactoryField, Model, Relation, RelationKind};
 
@@ -72,8 +71,8 @@ fn definition(model: &Model, with_factory: &HashSet<String>) -> Vec<FactoryField
             match variants.iter().find_map(|v| parent_factory(v)) {
                 Some(expr) => fields.push(field(&morph.name, expr, None)),
                 None => {
-                    let morph_value = variants.first().map(|v| v.snake()).unwrap_or_default();
-                    fields.push(field(&column.ident, format!("\"{morph_value}\""), Some(FK_NOTE)));
+                    let parent = variants.first().map(String::as_str).unwrap_or_default();
+                    fields.push(field(&column.ident, format!("MorphType::of::<{parent}>()"), Some(FK_NOTE)));
                     let id = model.fields.iter().find(|f| f.column == format!("{}_id", morph.name));
                     if let Some(id) = id.filter(|id| !id.nullable) {
                         fields.push(field(&id.ident, fake_value(&id.column, &id.ty), Some(FK_NOTE)));
@@ -100,14 +99,16 @@ fn definition(model: &Model, with_factory: &HashSet<String>) -> Vec<FactoryField
 fn belongs_to_of<'a>(model: &'a Model, column: &str) -> Option<&'a Relation> {
     model.relations.iter().find(|r| {
         r.kind == RelationKind::BelongsTo
-            && r.args.iter().find(|(k, _)| *k == "foreign_key").map_or(format!("{}_id", r.name), |(_, v)| v.clone()) == column
+            && r.args.iter().find(|(k, _)| *k == "foreign_key").map_or(format!("{}_id", r.name.trim_start_matches("r#")), |(_, v)| v.clone())
+                == naming::field_ident(column).0
     })
 }
 
 /// The `morph_to` reading `column` as its `_type` or `_id` column.
 fn morph_to_of<'a>(model: &'a Model, column: &str) -> Option<&'a Relation> {
     model.relations.iter().find(|r| {
-        r.kind == RelationKind::MorphTo && (column == format!("{}_type", r.name) || column == format!("{}_id", r.name))
+        let morph = r.name.trim_start_matches("r#");
+        r.kind == RelationKind::MorphTo && (column == format!("{morph}_type") || column == format!("{morph}_id"))
     })
 }
 
@@ -133,7 +134,8 @@ pub fn fake_value(column: &str, ty: &str) -> String {
         "serde_json::Value" => "serde_json::json!({})",
         "Vec<u8>" => "Vec::<u8>::new()",
         "IpAddr" => "std::net::IpAddr::from([127, 0, 0, 1])",
-        _ => "Default::default()",
+        // `create!` setters take `impl FillValue<T>`, so the type must be spelled out.
+        _ => return format!("<{ty}>::default()"),
     }
     .to_owned()
 }
@@ -225,6 +227,17 @@ mod tests {
     }
 
     #[test]
+    fn morph_to_fallback_uses_morph_type_of() {
+        let mut config = config();
+        config.exclude_factories = vec!["posts".into(), "videos".into()];
+        let models = run(&config);
+        let comment = factory(&models, "Comment");
+        assert_eq!(get(comment, "commentable_type").expr, "MorphType::of::<Post>()");
+        assert_eq!(get(comment, "commentable_type").note.as_deref(), Some(FK_NOTE));
+        assert_eq!(get(comment, "commentable_id").expr, "fake.number(1..=100)");
+    }
+
+    #[test]
     fn by_name_then_type() {
         let models = run(&config());
         let user = factory(&models, "User");
@@ -238,7 +251,9 @@ mod tests {
             ("amount", "Decimal", "fake.decimal(1..=999, 2)"),
             ("token", "Uuid", "fake.uuid()"),
             ("settings", "serde_json::Value", "serde_json::json!({})"),
-            ("plan", "crate::enums::Plan", "Default::default()"),
+            ("plan", "crate::enums::Plan", "<crate::enums::Plan>::default()"),
+            ("opens_at", "civil::Time", "<civil::Time>::default()"),
+            ("remember_token", "RememberToken", "<RememberToken>::default()"),
             ("count", "i64", "fake.number(1..=100)"),
             ("email", "i64", "fake.number(1..=100)"),
         ] {

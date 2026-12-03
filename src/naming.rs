@@ -22,15 +22,47 @@ const KEYWORDS: &[&str] = &[
     "override", "priv", "try", "typeof", "unsized", "virtual", "yield",
 ];
 
-/// `blog_posts` -> `BlogPost`, after removing `prefix`.
+/// Type names a model can't take: the prelude's, and those generated files import.
+const TAKEN_TYPES: &[&str] = &[
+    "Option", "Some", "None", "Result", "Ok", "Err", "String", "Vec", "Box", "Self", "Default",
+    "Clone", "Copy", "Iterator", "Drop", "Send", "Sync", "Sized", "Fn", "Timestamp", "Decimal",
+    "Uuid", "Ulid", "Faker", "IntoCreate", "BelongsTo", "HasMany", "BelongsToMany", "MorphTo",
+    "MorphMany", "MorphType", "PasswordHash", "RememberToken", "IpAddr",
+];
+
+/// Keywords that can't be raw identifiers (`r#self` is invalid).
+const NOT_RAW: &[&str] = &["crate", "self", "super", "Self", "_"];
+
+/// `blog_posts` -> `BlogPost`, after removing `prefix`. A name the prelude or the generated imports
+/// already use gets a `Model` suffix (`options` -> `OptionModel`).
 pub fn model_name(table: &str, prefix: &str) -> String {
     let table = table.strip_prefix(prefix).unwrap_or(table);
-    table.singular().studly()
+    let name = table.singular().studly();
+    if TAKEN_TYPES.contains(&name.as_str()) { format!("{name}Model") } else { name }
 }
 
-/// `BlogPost` -> `blog_post`, the model's file and module name.
+/// `BlogPost` -> `blog_post`, the model's file name (and module name, see [`module_ident`]).
 pub fn file_stem(model: &str) -> String {
-    model.snake()
+    let stem = model.snake();
+    if NOT_RAW.contains(&stem.as_str()) { format!("{stem}_") } else { stem }
+}
+
+/// The module for a file stem: `type` -> `r#type`.
+pub fn module_ident(stem: &str) -> String {
+    if KEYWORDS.contains(&stem) { format!("r#{stem}") } else { stem.to_owned() }
+}
+
+/// A relationship field name that compiles: `type` -> `r#type` (the framework strips `r#` when it
+/// derives keys), and `query` / `self` -> `query_` / `self_`, which can't be raw identifiers or are
+/// `#[model]` method names.
+pub fn relation_ident(name: &str) -> String {
+    if NOT_RAW.contains(&name) || RESERVED.contains(&name) {
+        format!("{name}_")
+    } else if KEYWORDS.contains(&name) {
+        format!("r#{name}")
+    } else {
+        name.to_owned()
+    }
 }
 
 /// The field for a column, and whether it needs `#[column("..")]` because the name changed.
@@ -106,6 +138,22 @@ mod tests {
         assert_eq!(field_ident("query"), ("query_".into(), true));
         assert_eq!(field_ident("delete"), ("delete_".into(), true));
         assert_eq!(field_ident("FirstName"), ("first_name".into(), true));
+    }
+
+    #[test]
+    fn prelude_and_keyword_names() {
+        assert_eq!(model_name("options", ""), "OptionModel");
+        assert_eq!(model_name("timestamps", ""), "TimestampModel");
+        assert_eq!(model_name("types", ""), "Type");
+        assert_eq!(file_stem("Type"), "type");
+        assert_eq!(module_ident("type"), "r#type");
+        assert_eq!(file_stem("Crate"), "crate_");
+        assert_eq!(module_ident("crate_"), "crate_");
+        assert_eq!(module_ident("post"), "post");
+        assert_eq!(relation_ident("type"), "r#type");
+        assert_eq!(relation_ident("query"), "query_");
+        assert_eq!(relation_ident("self"), "self_");
+        assert_eq!(relation_ident("author"), "author");
     }
 
     #[test]

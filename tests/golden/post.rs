@@ -2,8 +2,9 @@
 use laravel::model::{BelongsTo, BelongsToMany, Faker, HasMany, IntoCreate, MorphMany, create, factory, model};
 use laravel::numeric::Decimal;
 use laravel::time::Timestamp;
+use laravel::time::civil;
 
-use super::{Comment, Tag, User};
+use super::{Comment, Country, Tag, Type, User};
 
 #[model(table = "posts")]
 pub struct Post {
@@ -22,6 +23,9 @@ pub struct Post {
     pub created_at: Option<Timestamp>,
     pub updated_at: Option<Timestamp>,
     pub deleted_at: Option<Timestamp>,
+    pub type_id: Option<i64>,
+    pub country_code: Option<String>,
+    pub opens_at: civil::Time,
 
     #[belongs_to]
     pub author: BelongsTo<User>,
@@ -29,12 +33,18 @@ pub struct Post {
     pub editor: BelongsTo<Option<User>>,
     #[belongs_to]
     pub parent: BelongsTo<Post>,
+    #[belongs_to]
+    pub r#type: BelongsTo<Option<Type>>,
+    #[belongs_to(foreign_key = "country_code", owner_key = "code")]
+    pub country: BelongsTo<Option<Country>>,
     #[has_many(foreign_key = "parent_id")]
     pub posts: HasMany<Post>,
     #[belongs_to_many(table = "post_tag", foreign_join_key = "post_id", related_join_key = "tag_id")]
     pub tags: BelongsToMany<Tag>,
     #[belongs_to_many(table = "posts", foreign_join_key = "parent_id", related_join_key = "author_id")]
     pub posts_users: BelongsToMany<User>,
+    #[belongs_to_many(table = "posts", foreign_join_key = "parent_id", related_join_key = "type_id")]
+    pub posts_types: BelongsToMany<Type>,
     #[morph_many(Comment::commentable)]
     pub comments: MorphMany<Comment>,
 }
@@ -49,6 +59,7 @@ impl PostFactory {
             // shortcut: may violate the foreign key, set it in your seeder
             parent_id: fake.number(1..=100),
             title: fake.sentence(),
+            opens_at: <civil::Time>::default(),
         })
     }
 }
