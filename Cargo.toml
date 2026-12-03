@@ -15,3 +15,11 @@ regex = "1"
 
 [dev-dependencies]
 laravel-rust = { version = "0.1", default-features = false, features = ["database-sqlite"] }
+
+[features]
+# Only for building this crate on its own (CI, docs.rs, publish): laravel-rust 0.1 doesn't compile
+# with `database` and no driver. Apps don't need it; their own laravel-rust dependency picks the driver.
+sqlite = ["laravel-rust/database-sqlite"]
+
+[package.metadata.docs.rs]
+features = ["sqlite"]
