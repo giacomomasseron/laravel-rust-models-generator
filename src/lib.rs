@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod naming;
+pub mod schema;
 pub mod types;
 
 pub use config::Config;
