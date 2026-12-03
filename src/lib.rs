@@ -3,6 +3,7 @@
 pub mod config;
 pub mod model;
 pub mod naming;
+pub mod relations;
 pub mod schema;
 pub mod types;
 

@@ -54,13 +54,27 @@ pub struct Relation {
     pub morph_source: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Declaration order is the order relationships appear in a model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RelationKind {
     BelongsTo,
     HasMany,
     BelongsToMany,
     MorphTo,
     MorphMany,
+}
+
+impl RelationKind {
+    /// The attribute name: `belongs_to`, `has_many`, ...
+    pub fn attr(self) -> &'static str {
+        match self {
+            Self::BelongsTo => "belongs_to",
+            Self::HasMany => "has_many",
+            Self::BelongsToMany => "belongs_to_many",
+            Self::MorphTo => "morph_to",
+            Self::MorphMany => "morph_many",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
