@@ -1,6 +1,7 @@
 //! Generate Laravel Rust models from an existing database.
 
 pub mod config;
+pub mod model;
 pub mod naming;
 pub mod schema;
 pub mod types;
