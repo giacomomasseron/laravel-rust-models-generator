@@ -5,8 +5,10 @@ pub mod factory;
 pub mod model;
 pub mod naming;
 pub mod relations;
+pub mod render;
 pub mod schema;
 pub mod types;
+pub mod write;
 
 pub use config::Config;
 
