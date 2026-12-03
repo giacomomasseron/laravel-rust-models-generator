@@ -71,15 +71,19 @@ pub fn model_file(model: &Model) -> String {
         let name = &model.name;
         let fake = if fields.iter().any(|f| f.expr.contains("fake.")) { "fake" } else { "_fake" };
         out.push_str(&format!(
-            "\n#[factory({name})]\npub struct {name}Factory;\n\nimpl {name}Factory {{\n    fn definition({fake}: &mut Faker) -> impl IntoCreate<{name}> {{\n        create!({name} {{\n"
+            "\n#[factory({name})]\npub struct {name}Factory;\n\nimpl {name}Factory {{\n    fn definition({fake}: &mut Faker) -> impl IntoCreate<{name}> {{\n        create!({name} {{"
         ));
-        for field in fields {
-            if let Some(note) = &field.note {
-                out.push_str(&format!("            // {note}\n"));
+        if !fields.is_empty() {
+            out.push('\n');
+            for field in fields {
+                if let Some(note) = &field.note {
+                    out.push_str(&format!("            // {note}\n"));
+                }
+                out.push_str(&format!("            {}: {},\n", field.ident, field.expr));
             }
-            out.push_str(&format!("            {}: {},\n", field.ident, field.expr));
+            out.push_str("        ");
         }
-        out.push_str("        })\n    }\n}\n");
+        out.push_str("})\n    }\n}\n");
     }
 
     out
@@ -227,6 +231,14 @@ mod tests {
         assert!(comment.contains("    pub commentable_type: MorphType<Commentable>,\n"), "{comment}");
         assert!(comment.contains("    #[morph_to]\n    pub commentable: MorphTo<Commentable>,\n"), "{comment}");
         assert!(comment.contains("use laravel::model::{Faker, IntoCreate, MorphTo, MorphType, create, factory, model, morph};\n"), "{comment}");
+    }
+
+    #[test]
+    fn renders_empty_factory_on_one_line() {
+        let mut config = Config::default();
+        config.column_types.insert("documents.uuid".into(), "Uuid".into());
+        let document = file(&models(&config, true), "Document");
+        assert!(document.contains("    fn definition(_fake: &mut Faker) -> impl IntoCreate<Document> {\n        create!(Document {})\n    }\n"), "{document}");
     }
 
     #[test]

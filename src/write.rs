@@ -2,6 +2,9 @@
 //! `mod.rs`. Everything else belongs to the user.
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// The first line of every generated model file.
 pub const MARKER: &str =
@@ -100,6 +103,59 @@ fn parse_block(block: &str) -> BTreeMap<String, String> {
     entries
 }
 
+/// Files to write and delete, and notes for the user.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Plan {
+    pub writes: Vec<(PathBuf, String)>,
+    pub deletes: Vec<PathBuf>,
+    pub notes: Vec<String>,
+}
+
+/// Applies `plan`, then runs `check`. If anything fails, every touched file is put back the way
+/// it was (files the plan created are removed), so a bad run never leaves the app uncompilable.
+pub fn apply(plan: &Plan, check: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    let touched = plan.writes.iter().map(|(path, _)| path).chain(&plan.deletes);
+    let snapshots: Vec<(&PathBuf, Option<Vec<u8>>)> = touched.map(|path| (path, fs::read(path).ok())).collect();
+
+    let result = (|| {
+        for (path, contents) in &plan.writes {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
+            }
+            fs::write(path, contents).map_err(|e| io_error(path, e))?;
+        }
+        for path in &plan.deletes {
+            fs::remove_file(path).map_err(|e| io_error(path, e))?;
+        }
+        check()
+    })();
+
+    if result.is_err() {
+        for (path, before) in snapshots {
+            let _ = match before {
+                Some(bytes) => fs::write(path, bytes),
+                None => fs::remove_file(path),
+            };
+        }
+    }
+    result
+}
+
+fn io_error(path: &Path, error: std::io::Error) -> String {
+    format!("{}: {error}", path.display())
+}
+
+/// `cargo check` in the app root; the compiler's messages on failure.
+pub fn cargo_check(root: &Path) -> Result<(), String> {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let output = Command::new(cargo)
+        .args(["check", "--quiet", "--message-format", "short"])
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("Couldn't run cargo check: {e}"))?;
+    if output.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&output.stderr).into_owned()) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,5 +221,52 @@ mod tests {
         let state = |stem: &str| if stem == "tag" { FileState::Missing } else { FileState::Generated };
         let out = mod_rs(Some(&existing), &[], state);
         assert_eq!(out, block("mod post;\npub use post::POST;\n"));
+    }
+}
+
+#[cfg(test)]
+mod apply_tests {
+    use std::fs;
+
+    use super::*;
+    use crate::generate::tests::temp_path;
+
+    fn sample(dir: &std::path::Path) -> Plan {
+        Plan {
+            writes: vec![(dir.join("post.rs"), "new post".into()), (dir.join("tag.rs"), "new tag".into()), (dir.join("mod.rs"), "mod post;".into())],
+            deletes: vec![],
+            notes: vec![],
+        }
+    }
+
+    #[test]
+    fn apply_rolls_back_on_failed_check() {
+        let dir = temp_path("rollback");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("post.rs"), "old").unwrap();
+        fs::write(dir.join("stale.rs"), "stale").unwrap();
+        let mut plan = sample(&dir);
+        plan.deletes.push(dir.join("stale.rs"));
+        assert_eq!(apply(&plan, || Err("boom".into())), Err("boom".to_string()));
+        assert_eq!(fs::read_to_string(dir.join("post.rs")).unwrap(), "old");
+        assert_eq!(fs::read_to_string(dir.join("stale.rs")).unwrap(), "stale");
+        assert!(!dir.join("tag.rs").exists());
+        assert!(!dir.join("mod.rs").exists());
+    }
+
+    #[test]
+    fn apply_keeps_changes_on_passing_check() {
+        let dir = temp_path("apply");
+        let plan = sample(&dir);
+        apply(&plan, || Ok(())).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("post.rs")).unwrap(), "new post");
+        assert_eq!(fs::read_to_string(dir.join("tag.rs")).unwrap(), "new tag");
+    }
+
+    #[test]
+    fn cargo_check_reports_failure() {
+        let dir = temp_path("check");
+        fs::create_dir_all(&dir).unwrap();
+        assert!(cargo_check(&dir).unwrap_err().contains("Cargo.toml"));
     }
 }
