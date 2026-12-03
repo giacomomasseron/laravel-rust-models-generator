@@ -1,0 +1,17 @@
+[package]
+name = "laravel-models-generator"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+description = "Generate Laravel Rust models from an existing database."
+repository = "https://github.com/giacomomasseron/laravel-rust-models-generator"
+keywords = ["laravel", "models", "generator", "orm", "database"]
+categories = ["development-tools", "database"]
+
+[dependencies]
+laravel-rust = { version = "0.1", default-features = false, features = ["database"] }
+regex = "1"
+
+[dev-dependencies]
+laravel-rust = { version = "0.1", default-features = false, features = ["database-sqlite"] }
