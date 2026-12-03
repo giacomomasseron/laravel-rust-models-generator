@@ -163,7 +163,7 @@ Laravel Rust stores the snake_case model name (`post`) in `imageable_type`, whil
 - `"users.preferences" => "crate::models::Preferences"`: a struct with `#[derive(db::Json)]`
 
 Without an override:
-- every integer is `i64`
+- every integer is `i64`, except a foreign key, which takes the type of the key it references. A new app's starter `User` has a `u64` key, so `user_id` columns become `u64`
 - `datetime` and `timestamp` columns are `Timestamp`, read as UTC like Laravel Rust and PHP Laravel's default do (map a column to `civil::DateTime` if yours are stored in local time)
 - `password` is `PasswordHash` and `remember_token` is `RememberToken`, both hidden from JSON with `#[serde(skip)]`
 - a column type without a mapping becomes `String`, with a warning

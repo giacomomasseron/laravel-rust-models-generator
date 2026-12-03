@@ -10,5 +10,6 @@ First release: a Rust port of [giacomomasseron/laravel-models-generator](https:/
 - PostgreSQL, MySQL, MariaDB and SQLite, read through the framework's schema inspector.
 - `belongs_to`, `has_many`, `belongs_to_many`, `morph_to` and `morph_many` relationships.
 - Factories in the model file.
+- Foreign-key fields take the type of the key they reference, read from hand-written models too (the starter `User` has a `u64` key).
 - Generated files are marked. Files without the marker are never touched, and a run whose output doesn't compile is rolled back.
 - Fixed compared with the PHP package: relationship names strip only the `_id` suffix (`video_id` gives `video`, not `veo`), standard pivots name the relation after the related table (`post_tag` gives `tags`), and `belongs_to_many` uses the pivot's foreign-key columns.
