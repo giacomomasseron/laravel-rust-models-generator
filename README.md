@@ -34,7 +34,7 @@ laravel laravel-models-generator:generate -f
 ## Requirements
 
 - Rust 1.99 or newer
-- A Laravel Rust 0.1 app (`laravel-rust = "0.1"` with the `database` feature and a driver)
+- A Laravel Rust 0.7 app (`laravel-rust = "0.7"` with the `database` feature and a driver)
 - A database Laravel Rust supports: MariaDB, MySQL, PostgreSQL or SQLite
 
 ## Installation

@@ -1,7 +1,7 @@
 //! Reads tables, columns, keys and foreign keys through the framework's schema inspector into
 //! plain data, so everything after this step is synchronous and testable without a database.
 
-use laravel::db::AnyConnection;
+use laravel::db::Connection;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TableSchema {
@@ -34,7 +34,7 @@ pub struct ForeignKeySchema {
 ///
 /// shortcut: the framework lists only the schemas in Postgres' search path and the current MySQL
 /// database, so `-s` can only narrow those down; query `information_schema` directly if users need more.
-pub async fn read(db: &AnyConnection, schema: Option<&str>, views: bool) -> laravel::Result<Vec<TableSchema>> {
+pub async fn read(db: &Connection, schema: Option<&str>, views: bool) -> laravel::Result<Vec<TableSchema>> {
     let qualify = |name: &str| schema.map_or_else(|| name.to_owned(), |s| format!("{s}.{name}"));
     let mut tables = Vec::new();
 
@@ -84,7 +84,7 @@ pub async fn read(db: &AnyConnection, schema: Option<&str>, views: bool) -> lara
     Ok(tables)
 }
 
-async fn columns(db: &AnyConnection, table: String) -> laravel::Result<Vec<ColumnSchema>> {
+async fn columns(db: &Connection, table: String) -> laravel::Result<Vec<ColumnSchema>> {
     Ok(db
         .schema()
         .columns(table)
