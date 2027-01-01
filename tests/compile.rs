@@ -14,7 +14,7 @@ fn golden_output_compiles() {
     let krate = common::temp_dir("compile");
     fs::write(
         krate.join("Cargo.toml"),
-        "[package]\nname = \"fixture_app\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[dependencies]\nlaravel-rust = { version = \"0.1\", default-features = false, features = [\"database-sqlite\"] }\nserde_json = \"1\"\n\n[workspace]\n",
+        "[package]\nname = \"fixture_app\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[dependencies]\nlaravel-rust = { version = \"0.7\", default-features = false, features = [\"database-sqlite\"] }\nserde_json = \"1\"\n\n[workspace]\n",
     )
     .unwrap();
     fs::create_dir_all(krate.join(".cargo")).unwrap();

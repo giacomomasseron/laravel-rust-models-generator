@@ -4,11 +4,12 @@
 use laravel::str::Str;
 
 /// Names `#[model]` generates as methods, so a field can't use them. Copied from
-/// `laravel-rust-model-macros` 0.1.5, `src/model.rs` (`GENERATED`).
+/// `laravel-rust-model-macros` 0.7.0, `src/model.rs` (`GENERATED`).
 const RESERVED: &[&str] = &[
     "query", "all", "find", "find_or_fail", "find_many", "first_where", "create", "destroy",
     "first_or_create", "update_or_create", "insert", "upsert", "update", "increment", "decrement",
-    "delete", "fresh", "refresh", "is", "is_not", "load", "load_missing", "load_count",
+    "delete", "fresh", "refresh", "is", "is_not", "load", "load_where", "load_missing",
+    "load_count",
     "load_exists", "load_sum", "load_max", "load_min", "load_avg", "without_relations",
     "replicate", "delete_quietly", "fill", "quietly", "factory",
 ];
@@ -137,6 +138,7 @@ mod tests {
         assert_eq!(field_ident("type"), ("type_".into(), true));
         assert_eq!(field_ident("query"), ("query_".into(), true));
         assert_eq!(field_ident("delete"), ("delete_".into(), true));
+        assert_eq!(field_ident("load_where"), ("load_where_".into(), true));
         assert_eq!(field_ident("FirstName"), ("first_name".into(), true));
     }
 
